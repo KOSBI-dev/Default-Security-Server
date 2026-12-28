@@ -4,6 +4,10 @@
 # Запуск ТОЛЬКО на целевом Linux-сервере: sudo bash dss.sh
 # Если падает с "command not found" — на сервере выполни: sed -i 's/\r$//' dss.sh
 # Репозиторий: https://github.com/KOSBI-dev/Default-Security-Server
+# v7.2.7:
+#   - ask()/ask_secret(): собственный построчный ввод в raw-режиме вместо
+#     Readline (read -e): Backspace/DEL корректно удаляют ровно один символ,
+#     не-ASCII (русские буквы) игнорируются, вставка ключа остаётся скрытой
 # v7.2.6:
 #   - 2FA: google-authenticator запускается через script (PTY), поэтому QR-код
 #     снова отображается в терминале, а вывод по-прежнему пишется в tee-лог
@@ -211,25 +215,6 @@ ensure_utf8_locale() {
 }
 ensure_utf8_locale "$@"
 
-# Полный запрет ввода русских букв (и других не-ASCII символов русской
-# раскладки) в запросах ask()/ask_secret(): привязываем их к пустой макросе
-# Readline, поэтому символ не попадает в строку вообще. Это обходит баг
-# отрисовки/удаления многобайтовых символов в некоторых терминалах.
-configure_input_filter() {
-    local _probe="ж" _chars _ch _i
-    if [ "${#_probe}" -ne 1 ]; then
-        return 0
-    fi
-    _chars="абвгдеёжзийклмнопрстуфхцчшщъыьэюя"
-    _chars="${_chars}АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ"
-    _chars="${_chars}№«»"
-    for (( _i=0; _i<${#_chars}; _i++ )); do
-        _ch="${_chars:_i:1}"
-        bind "\"${_ch}\": \"\"" 2>/dev/null || true
-    done
-}
-configure_input_filter
-
 set -e
 set -E
 [ -n "${DEBUG:-}" ] && set -x
@@ -237,7 +222,7 @@ set -E
 # =============================================================================
 # Глобальные переменные
 # =============================================================================
-SCRIPT_VERSION="v7.2.6"
+SCRIPT_VERSION="v7.2.7"
 LAST_STEP="Preparation"
 TS="$(date +%Y%m%d%H%M%S)"
 BACKUP_DIR="/root/dss-backup-$TS"
@@ -1836,19 +1821,102 @@ choose_language() {
     load_lang "$LANG_CODE"
 }
 
-# Скрытый ввод (не эхо)
-ask_secret() {
-    local _v=""
+# Построчный ввод без Readline (raw-режим):
+# - видимый и скрытый режим;
+# - Backspace/DEL удаляют ровно один ASCII-символ;
+# - не-ASCII (кириллица, CJK) и управляющие символы игнорируются;
+# - escape-последовательности (стрелки, bracketed paste) проглатываются.
+_dss_read_line() {
+    local _var="$1" _hidden="${2:-0}" _buf="" _ch _ord _seq _seq2 _n _i _saved=""
+    local _in=8 _out=8 _out_opened=0
     if [ -c /dev/tty ] && [ -r /dev/tty ]; then
-        read -e -r -s _v </dev/tty || _v=""
-    elif [ -t 0 ]; then
-        read -e -r -s _v || _v=""
+        exec 8<>/dev/tty
+    elif [ -t 0 ] && [ -t 1 ]; then
+        exec 8<&0 7>&1
+        _in=8
+        _out=7
+        _out_opened=1
     else
         echo "[!] No TTY / Нет TTY / 没有 TTY: sudo bash dss.sh (not via pipe / не через pipe / 不要通过管道)"
         exit 1
     fi
+    _saved="$(stty -g <&$_in 2>/dev/null || true)"
+    if [ -n "$_saved" ]; then
+        _DSS_TTY_SAVED="$_saved"
+        _DSS_TTY_FD="$_in"
+        stty -echo -icanon min 1 time 0 <&$_in 2>/dev/null || true
+    fi
+    while :; do
+        if ! IFS= read -rsn1 _ch <&$_in; then
+            break
+        fi
+        case "$_ch" in
+            ""|$'\n'|$'\r')
+                break
+                ;;
+            $'\x7f'|$'\x08')
+                if [ -n "$_buf" ]; then
+                    _buf="${_buf%?}"
+                    if [ "$_hidden" != 1 ]; then
+                        printf '\b \b' >&$_out
+                    fi
+                fi
+                ;;
+            $'\x15')
+                if [ -n "$_buf" ]; then
+                    _n="${#_buf}"
+                    if [ "$_hidden" != 1 ]; then
+                        for (( _i=0; _i<_n; _i++ )); do
+                            printf '\b \b' >&$_out
+                        done
+                    fi
+                    _buf=""
+                fi
+                ;;
+            $'\x04')
+                [ -z "$_buf" ] && break
+                ;;
+            $'\x1b')
+                _seq=""
+                if IFS= read -t 0.05 -rsn1 _seq <&$_in; then
+                    case "$_seq" in
+                        "["|"O")
+                            while IFS= read -t 0.05 -rsn1 _seq2 <&$_in; do
+                                case "$_seq2" in
+                                    [A-Za-z~]) break ;;
+                                esac
+                            done
+                            ;;
+                    esac
+                fi
+                ;;
+            *)
+                if [[ "$_ch" == [[:ascii:]] ]]; then
+                    _ord="$(printf '%d' "'$_ch")"
+                    if [ "$_ord" -ge 32 ] && [ "$_ord" -le 126 ]; then
+                        _buf+="$_ch"
+                        if [ "$_hidden" != 1 ]; then
+                            printf '%s' "$_ch" >&$_out
+                        fi
+                    fi
+                fi
+                ;;
+        esac
+    done
+    if [ -n "$_saved" ]; then
+        stty "$_saved" 2>/dev/null <&$_in || true
+        _DSS_TTY_SAVED=""
+        _DSS_TTY_FD=""
+    fi
+    exec 8>&- || true
+    [ "$_out_opened" = 1 ] && exec 7>&- || true
     printf '\n'
-    printf -v "$1" '%s' "$_v"
+    printf -v "$_var" '%s' "$_buf"
+}
+
+# Скрытый ввод (не эхо)
+ask_secret() {
+    _dss_read_line "$1" 1
 }
 
 # Подтверждение да/нет (учитывает --yes и языки)
@@ -2115,6 +2183,20 @@ emergency_creds() {
     save_credentials
 }
 
+_DSS_TTY_SAVED=""
+_DSS_TTY_FD=""
+restore_tty_settings() {
+    if [ -n "${_DSS_TTY_SAVED:-}" ]; then
+        if [ -n "${_DSS_TTY_FD:-}" ]; then
+            stty "$_DSS_TTY_SAVED" 2>/dev/null <&$_DSS_TTY_FD || true
+        else
+            stty "$_DSS_TTY_SAVED" 2>/dev/null < /dev/tty || true
+        fi
+        _DSS_TTY_SAVED=""
+        _DSS_TTY_FD=""
+    fi
+}
+
 on_error() {
     local rc=$?
     trap - ERR
@@ -2131,6 +2213,7 @@ on_error() {
 on_exit() {
     local rc=$?
     trap - ERR
+    restore_tty_settings
     cleanup_auto_test
     rm -f "${_ga_log:-}" 2>/dev/null || true
     rm -f "${TS_KEY_TMP:-}" 2>/dev/null || true
@@ -2159,21 +2242,7 @@ trap 'INTERRUPTED=HUP; exit 129' HUP
 
 # Всегда читаем с TTY
 ask() {
-    local _v=""
-    if [ -c /dev/tty ] && [ -r /dev/tty ]; then
-        # readline (-e): Backspace/Delete/стрелки работают корректно,
-        # даже если терминал шлёт ^H вместо ^?
-        read -e -r _v </dev/tty || _v=""
-        # readline в неинтерактивном bash не печатает перевод строки после Enter
-        printf '\n'
-    elif [ -t 0 ]; then
-        read -e -r _v || _v=""
-        printf '\n'
-    else
-        echo "[!] No TTY / Нет TTY / 没有 TTY: sudo bash dss.sh (not via pipe / не через pipe / 不要通过管道)"
-        exit 1
-    fi
-    printf -v "$1" '%s' "$_v"
+    _dss_read_line "$1" 0
 }
 
 # ---------- CLI, состояние, lock, preflight ----------
