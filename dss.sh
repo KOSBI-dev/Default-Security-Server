@@ -4,6 +4,8 @@
 # Запуск ТОЛЬКО на целевом Linux-сервере: sudo bash dss.sh
 # Если падает с "command not found" — на сервере выполни: sed -i 's/\r$//' dss.sh
 # Репозиторий: https://github.com/KOSBI-dev/Default-Security-Server
+# v6.6.2:
+#   - первое сообщение выбора языка — на английском, Enter выбирает English
 # v6.6.1:
 #   - ввод через readline (read -e): Backspace/Delete/стрелки работают
 #     корректно, в т.ч. если терминал шлёт ^H вместо ^?
@@ -123,7 +125,7 @@ set -E
 # =============================================================================
 # Глобальные переменные
 # =============================================================================
-SCRIPT_VERSION="v6.6.1"
+SCRIPT_VERSION="v6.6.2"
 LAST_STEP="Preparation"
 TS="$(date +%Y%m%d%H%M%S)"
 BACKUP_DIR="/root/dss-backup-$TS"
@@ -1084,7 +1086,7 @@ choose_language() {
     if [ -z "$_choice" ]; then
         while :; do
             printf '\n'
-            printf '  %sDSS — Select language / Выберите язык / 选择语言%s\n' "$C_BOLD" "$C_RESET"
+            printf '  %sDSS — Select language%s [1-3, Enter = English]\n' "$C_BOLD" "$C_RESET"
             printf '    %s[1]%s Русский (ru)\n' "$C_CYAN" "$C_RESET"
             printf '    %s[2]%s English (en)\n' "$C_CYAN" "$C_RESET"
             printf '    %s[3]%s 中文 (zh)\n' "$C_CYAN" "$C_RESET"
@@ -1095,9 +1097,9 @@ choose_language() {
                 1|ru|русский) _choice="ru"; break ;;
                 2|en|english) _choice="en"; break ;;
                 3|zh|cn|chinese|中文) _choice="zh"; break ;;
-                "") _choice="ru"; break ;;
+                "") _choice="en"; break ;;
                 *)
-                    printf '  %s[!] Invalid choice / Неверный выбор / 无效选择 — 1, 2, 3%s\n' "$C_RED" "$C_RESET"
+                    printf '  %s[!] Invalid choice. Enter 1, 2 or 3.%s\n' "$C_RED" "$C_RESET"
                     ;;
             esac
         done
