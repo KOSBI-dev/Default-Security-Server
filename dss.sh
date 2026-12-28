@@ -4,6 +4,9 @@
 # Запуск ТОЛЬКО на целевом Linux-сервере: sudo bash dss.sh
 # Если падает с "command not found" — на сервере выполни: sed -i 's/\r$//' dss.sh
 # Репозиторий: https://github.com/KOSBI-dev/Default-Security-Server
+# v6.6.1:
+#   - ввод через readline (read -e): Backspace/Delete/стрелки работают
+#     корректно, в т.ч. если терминал шлёт ^H вместо ^?
 # v6.6:
 #   - выбор языка в начале скрипта: 1) Русский 2) English 3) 中文
 #     (или сразу: DSS_LANG=ru|en|zh)
@@ -120,7 +123,7 @@ set -E
 # =============================================================================
 # Глобальные переменные
 # =============================================================================
-SCRIPT_VERSION="v6.6"
+SCRIPT_VERSION="v6.6.1"
 LAST_STEP="Preparation"
 TS="$(date +%Y%m%d%H%M%S)"
 BACKUP_DIR="/root/dss-backup-$TS"
@@ -1233,9 +1236,11 @@ trap on_exit EXIT
 ask() {
     local _v=""
     if [ -c /dev/tty ] && [ -r /dev/tty ]; then
-        read -r _v </dev/tty || _v=""
+        # readline (-e): Backspace/Delete/стрелки работают корректно,
+        # даже если терминал шлёт ^H вместо ^?
+        read -e -r _v </dev/tty || _v=""
     elif [ -t 0 ]; then
-        read -r _v || _v=""
+        read -e -r _v || _v=""
     else
         echo "[!] No TTY / Нет TTY / 没有 TTY: sudo bash dss.sh (not via pipe / не через pipe / 不要通过管道)"
         exit 1

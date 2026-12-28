@@ -1,6 +1,6 @@
 # Default Security Server (`dss.sh`)
 
-![version](https://img.shields.io/badge/version-v6.6-2ea44f)
+![version](https://img.shields.io/badge/version-v6.6.1-2ea44f)
 ![languages](https://img.shields.io/badge/languages-ru%20%7C%20en%20%7C%20zh-blue)
 ![shell](https://img.shields.io/badge/shell-bash-4eaa25?logo=gnubash&logoColor=white)
 
@@ -102,6 +102,13 @@ curl -fsSL https://raw.githubusercontent.com/KOSBI-dev/Default-Security-Server/m
   группы, `sudo` и пароли остаются новыми.
 
 ## Изменения
+
+### v6.6.1
+
+- Ввод во всех интерактивных запросах переведён на `read -e` (readline):
+  Backspace, Delete и стрелки работают корректно, даже если терминал отправляет
+  `^H` вместо `^?` (раньше при несовпадении `stty erase` курсор мог просто
+  уезжать влево без удаления текста).
 
 ### v6.6
 
