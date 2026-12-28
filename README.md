@@ -1,6 +1,6 @@
 # Default Security Server (`dss.sh`)
 
-![version](https://img.shields.io/badge/version-v7.2.2-2ea44f)
+![version](https://img.shields.io/badge/version-v7.2.3-2ea44f)
 ![languages](https://img.shields.io/badge/languages-ru%20%7C%20en%20%7C%20zh-blue)
 ![shell](https://img.shields.io/badge/shell-bash-4eaa25?logo=gnubash&logoColor=white)
 
@@ -121,6 +121,10 @@ curl -fsSL https://raw.githubusercontent.com/KOSBI-dev/Default-Security-Server/m
 
 ### Изменения
 
+- **v7.2.3** — исправлен ввод кириллицы/многобайтовых символов в запросах: если
+  локаль сервера не UTF-8 (`C`/`POSIX`), скрипт перезапускается с доступной
+  UTF-8 локалью (`C.UTF-8` и т.п.), иначе readline портил строку при удалении
+  русской буквы.
 - **v7.2.2** — исправлен `acquire_lock()`: `exec 9>"$LOCK_FILE" 2>/dev/null` навсегда
   перенаправлял stderr всего скрипта в `/dev/null`, из-за чего введённые `y`/`n` не
   отображались; теперь stderr не трогается. Добавлено единое меню выбора
@@ -267,6 +271,9 @@ curl -fsSL https://raw.githubusercontent.com/KOSBI-dev/Default-Security-Server/m
 
 ### 更新记录
 
+- **v7.2.3** — 修复提示输入中俄语/多字节字符的问题：如果服务器 locale 不是
+  UTF-8（`C`/`POSIX`），脚本会使用可用的 UTF-8 locale（如 `C.UTF-8`）重新启动，
+  否则 readline 在删除俄语字母时会破坏整行。
 - **v7.2.2** — 修复 `acquire_lock()`：`exec 9>"$LOCK_FILE" 2>/dev/null` 会把整个脚本的
   stderr 永久重定向到 `/dev/null`，导致输入的 `y`/`n` 不显示；现在不再修改 stderr。
   新增统一的 VPN/Tunnel 选择菜单（NetBird、Cloudflare Tunnel、Tailscale / Headscale、
@@ -439,6 +446,12 @@ Example: `sudo DSS_LANG=en NEW_SSH_PORT=2222 bash /tmp/dss.sh`
   the user, groups, `sudo` and passwords stay new.
 
 ## Changelog
+
+### v7.2.3
+
+- Fixed Cyrillic/multibyte input in prompts: if the server locale is not UTF-8
+  (`C`/`POSIX`), Readline mangles the line when deleting a Cyrillic character;
+  the script now re-execs itself with an available UTF-8 locale (`C.UTF-8`, etc.).
 
 ### v7.2.2
 

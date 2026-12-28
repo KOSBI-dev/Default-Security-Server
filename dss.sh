@@ -4,6 +4,9 @@
 # Запуск ТОЛЬКО на целевом Linux-сервере: sudo bash dss.sh
 # Если падает с "command not found" — на сервере выполни: sed -i 's/\r$//' dss.sh
 # Репозиторий: https://github.com/KOSBI-dev/Default-Security-Server
+# v7.2.3:
+#   - ensure_utf8_locale(): если локаль не UTF-8 (C/POSIX), readline ломал
+#     ввод/удаление кириллицы; скрипт перезапускается с доступной UTF-8 локалью
 # v7.2.2:
 #   - acquire_lock(): убран 'exec 9>"$LOCK_FILE" 2>/dev/null' — редирект stderr
 #     применялся ко всему shell навсегда, readline переставал показывать ввод y/n;
@@ -166,6 +169,39 @@ if [ -z "${DSS_REEXEC:-}" ]; then
     fi
 fi
 
+# readline корректно работает с многобайтовыми символами (кириллица, CJK)
+# только в UTF-8 локали. В C/POSIX после русской буквы Backspace/отрисовка
+# ломаются (строка пропадает). Если локаль не UTF-8 — перезапускаем скрипт
+# с доступной UTF-8 локалью (C.UTF-8 и т.п.).
+ensure_utf8_locale() {
+    local _probe="ж" _loc="" _cand=""
+    if [ "${#_probe}" -eq 1 ]; then
+        return 0
+    fi
+    if [ "${DSS_UTF8_REEXEC:-0}" = 1 ]; then
+        return 0
+    fi
+    for _loc in C.UTF-8 C.utf8 en_US.UTF-8 en_US.utf8 ru_RU.UTF-8 ru_RU.utf8; do
+        if LC_ALL="$_loc" bash -c '_p="ж"; [ "${#_p}" -eq 1 ]' 2>/dev/null; then
+            export DSS_UTF8_REEXEC=1
+            export LC_ALL="$_loc"
+            exec bash "$0" "$@"
+        fi
+    done
+    if command -v locale >/dev/null 2>&1; then
+        while IFS= read -r _cand; do
+            [ -n "$_cand" ] || continue
+            if LC_ALL="$_cand" bash -c '_p="ж"; [ "${#_p}" -eq 1 ]' 2>/dev/null; then
+                export DSS_UTF8_REEXEC=1
+                export LC_ALL="$_cand"
+                exec bash "$0" "$@"
+            fi
+        done < <(locale -a 2>/dev/null | grep -iE '\.utf-?8$' || true)
+    fi
+    return 0
+}
+ensure_utf8_locale "$@"
+
 set -e
 set -E
 [ -n "${DEBUG:-}" ] && set -x
@@ -173,7 +209,7 @@ set -E
 # =============================================================================
 # Глобальные переменные
 # =============================================================================
-SCRIPT_VERSION="v7.2.2"
+SCRIPT_VERSION="v7.2.3"
 LAST_STEP="Preparation"
 TS="$(date +%Y%m%d%H%M%S)"
 BACKUP_DIR="/root/dss-backup-$TS"
