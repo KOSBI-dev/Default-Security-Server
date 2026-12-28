@@ -4,6 +4,26 @@
 # Запуск ТОЛЬКО на целевом Linux-сервере: sudo bash dss.sh
 # Если падает с "command not found" — на сервере выполни: sed -i 's/\r$//' dss.sh
 # Репозиторий: https://github.com/KOSBI-dev/Default-Security-Server
+# v7.0.0:
+#   - CLI-флаги (--help, --lang, --user, --port, --key-file, --no-2fa, --netbird,
+#     --netbird-key-file, --skip-upgrade, --auto-updates, --sysctl-hardening,
+#     --dry-run/--check, --save-creds, --keep-port, --keep-passwords, --keep-script,
+#     --allow-unsynced-ntp, --force-container, --rollback, --yes, --quiet)
+#   - логирование в /root/dss-<ts>.log без секретов; --save-creds сохраняет
+#     пароли в /root/dss-credentials-<ts>.txt (600); JSON-отчёт /root/dss-report-<ts>.json
+#   - fail2ban: конфиг в /etc/fail2ban/jail.d/99-dss.local (не перезаписывает jail.local),
+#     рецидивисты (recidive), выбор banaction (ipset/iptables/nftables/firewalld)
+#   - префлайт: дисковое место, сеть, контейнер, порты, фаервол, Docker/Podman;
+#     подтверждение перед изменением существующего фаервола
+#   - блокировка от параллельного запуска (flock), обработка INT/TERM/HUP
+#   - 2FA: один ввод кода (вариант 2) — подтверждение в google-authenticator,
+#     oathtool больше не нужен; при 2FA обязательна синхронизация NTP
+#   - автопроверка в конце: пароли sudo/root через PAM/PTY, loopback SSH-тест
+#     с временным ключом и TOTP; при успехе ручная проверка не требуется
+#   - SSH: HostKeyAlgorithms/PubkeyAcceptedAlgorithms/CASignatureAlgorithms
+#   - опциональные шаги 14/15: автообновления безопасности и sysctl-харденинг
+#   - --rollback: полный откат по rollback.meta последнего бэкапа
+#   - NetBird: скрытый ввод/файл setup key, --setup-key-file, systemd drop-in
 # v6.6.2:
 #   - первое сообщение выбора языка — на английском, Enter выбирает English
 # v6.6.1:
@@ -74,6 +94,13 @@ if [ -z "${DSS_REEXEC:-}" ]; then
         _need_reexec=1
     fi
     if [ "$_need_reexec" = 1 ]; then
+        for _a in "$@"; do
+            case "$_a" in
+                -h|--help) _need_reexec=0 ;;
+            esac
+        done
+    fi
+    if [ "$_need_reexec" = 1 ]; then
         _tmp="$(mktemp /tmp/dss.XXXXXX.sh)"
         _copied=0
         if [ -f "$_bss" ]; then
@@ -125,15 +152,70 @@ set -E
 # =============================================================================
 # Глобальные переменные
 # =============================================================================
-SCRIPT_VERSION="v6.6.2"
+SCRIPT_VERSION="v7.0.0"
 LAST_STEP="Preparation"
 TS="$(date +%Y%m%d%H%M%S)"
 BACKUP_DIR="/root/dss-backup-$TS"
+LOG_FILE="/root/dss-$TS.log"
+CREDS_FILE="/root/dss-credentials-$TS.txt"
+REPORT_FILE="/root/dss-report-$TS.json"
+STATE_FILE="/etc/dss.conf"
 SSHD_CONFIG="/etc/ssh/sshd_config"
 SSHD_CONFIG_D="/etc/ssh/sshd_config.d"
 PAM_SSHD="/etc/pam.d/sshd"
 SUDOERS_FILE="/etc/sudoers.d/99-sudousers"
-TOTAL_STEPS=13
+F2B_JAIL_FILE="/etc/fail2ban/jail.d/99-dss.local"
+SYSCTL_FILE="/etc/sysctl.d/99-dss-hardening.conf"
+TOTAL_STEPS=15
+
+# CLI / режимы
+LOG_ENABLED=0
+SAVE_CREDS=0
+DRY_RUN=0
+ASSUME_YES=0
+QUIET=0
+OPT_USER=""
+OPT_2FA=""
+OPT_NETBIRD=""
+OPT_NETBIRD_KEY=""
+OPT_NETBIRD_KEY_FILE=""
+OPT_AUTO_UPDATES=""
+OPT_SYSCTL=""
+OPT_ROLLBACK=0
+OPT_ALLOW_UNSYNCED_NTP="${DSS_ALLOW_UNSYNCED_NTP:-0}"
+OPT_FORCE_CONTAINER=0
+OPT_KEEP_PORT=0
+OPT_KEEP_PASSWORDS=0
+UPDATES_ENABLED=0
+SYSCTL_ENABLED=0
+PUBKEY_LIST=()
+SAVED_PORT=""
+
+# Preflight / rollback tracking
+PRE_UFW_ACTIVE=0
+PRE_FIREWALLD_ACTIVE=0
+PRE_HAS_LISTENERS=0
+DOCKER_PRESENT=0
+FW_SKIPPED=0
+FW_ADDED_UFW_RULES=""
+FW_ADDED_FW_PORTS=""
+F2B_JAIL_CREATED=0
+F2B_JAIL_BACKED_UP=0
+SELINUX_PORT_ADDED=0
+SYSCTL_CREATED=0
+AUTO_UPDATES_FILES_CREATED=""
+AUTO_CHECK_OK=0
+AUTO_TEST_ACTIVE=0
+AUTO_TEST_DIR=""
+AUTO_TEST_AK_FILE=""
+AUTO_TEST_AK_BACKUP=""
+INTERRUPTED=""
+LOCK_FILE="/run/dss.lock"
+LOCK_DIR=""
+LOCK_DIR_CREATED=0
+SHOW_HELP=0
+CREDS_FILE_SAVED=0
+POSITIONAL_ARGS=()
 
 NEW_USER_NAME=""
 USER_PASSWORD=""
@@ -182,7 +264,7 @@ APT_UPDATED=0
 # Их активные копии в sshd_config и sshd_config.d/*.conf комментируются,
 # чтобы действовали только значения скрипта. AllowUsers тоже комментируется:
 # вместе с AllowGroups он может заблокировать нового пользователя.
-SSHD_KEYS="port allowgroups allowusers permitrootlogin passwordauthentication pubkeyauthentication permitemptypasswords hostkey kexalgorithms ciphers macs loglevel x11forwarding allowtcpforwarding allowagentforwarding allowstreamlocalforwarding gatewayports permittunnel permituserenvironment ignorerhosts hostbasedauthentication kerberosauthentication gssapiauthentication logingracetime maxstartups maxauthtries clientaliveinterval clientalivecountmax usepam challengeresponseauthentication kbdinteractiveauthentication authenticationmethods"
+SSHD_KEYS="port allowgroups allowusers permitrootlogin passwordauthentication pubkeyauthentication permitemptypasswords hostkey hostkeyalgorithms pubkeyacceptedalgorithms pubkeyacceptedkeytypes casignaturealgorithms kexalgorithms ciphers macs loglevel x11forwarding allowtcpforwarding allowagentforwarding allowstreamlocalforwarding gatewayports permittunnel permituserenvironment ignorerhosts hostbasedauthentication kerberosauthentication gssapiauthentication logingracetime maxstartups maxauthtries clientaliveinterval clientalivecountmax usepam challengeresponseauthentication kbdinteractiveauthentication authenticationmethods"
 KEYS_RE="$(echo $SSHD_KEYS | tr ' ' '|')"
 
 # Цвета (вывод в терминал). NO_COLOR=1 — без цвета.
@@ -315,9 +397,6 @@ load_lang() {
         MSG[ga_install_failed]='google-authenticator не установился. Запусти снова без 2FA или установи пакет вручную. Выход (ничего не изменено).'
         MSG[ga_module_missing]='Не найден модуль pam_google_authenticator.so. Выход (ничего не изменено).'
         MSG[ga_present]='google-authenticator и PAM-модуль есть'
-        MSG[installing_oathtool]='Устанавливаю oathtool (проверка OTP-кода)...'
-        MSG[oathtool_present]='oathtool есть'
-        MSG[oathtool_missing]='oathtool не установился — код 2FA не будет проверяться перед включением'
         MSG[ntp_synced]='Время синхронизировано (NTP)'
         MSG[ntp_not_synced]='Время НЕ синхронизировано (timedatectl). Коды 2FA могут не подходить.'
         MSG[old_ssh_ports]='Текущий порт(ы) SSH: %s'
@@ -417,11 +496,7 @@ load_lang() {
         MSG[try_2fa_save]='и СОХРАНИ аварийные коды (emergency scratch codes).'
         MSG[ga_error]='google-authenticator завершился с ошибкой'
         MSG[ga_file_missing]='Файл %s не создан'
-        MSG[oathtool_missing_tfa]='oathtool нет — код не проверяю, считаю 2FA настроенной'
-        MSG[prompt_otp]='Введи текущий 6-значный код из приложения для проверки: '
-        MSG[otp_ok]='Код верный'
-        MSG[otp_wrong]='Код неверный. Проверь время на телефоне и сервере (timedatectl). Создаю заново...'
-        MSG[otp_wrong_hint]='(удали старую запись этого сервера в приложении перед новым сканированием)'
+        MSG[otp_ok]='Код подтверждён'
         MSG[tfa_mandatory]='2FA обязательна (nullok убран из %s)'
         MSG[tfa_nullok_remove_failed]='Не удалось убрать nullok — проверь %s вручную'
         MSG[tfa_not_configured_title]='2FA НЕ НАСТРОЕНА — сейчас вход ТОЛЬКО ПО КЛЮЧУ'
@@ -481,6 +556,113 @@ load_lang() {
         MSG[final_all_done]='Всё готово. Хост: %s.'
         MSG[final_script_done]='Скрипт %s завершён.'
         MSG[script_removed]='Локальная копия скрипта удалена.'
+        MSG[help_text]='DSS — скрипт начальной настройки безопасности Linux-сервера\n\nИспользование: sudo bash dss.sh [опции]\n\nОпции:\n  -h, --help                 показать эту справку\n  --lang ru|en|zh            язык интерфейса\n  --user NAME                имя нового пользователя (по умолчанию userssh)\n  --port N                   порт SSH (1024-65535)\n  --key-file PATH            файл с публичным SSH-ключом (можно несколько раз)\n  --no-2fa                   не включать 2FA\n  --netbird                  установить NetBird\n  --netbird-key KEY          setup key NetBird\n  --netbird-key-file PATH    файл с setup key NetBird\n  --skip-upgrade             пропустить обновление системы\n  --auto-updates             включить автообновления безопасности\n  --sysctl-hardening         включить sysctl-харденинг\n  --dry-run, --check         проверить окружение и показать план без изменений\n  --save-creds               сохранить пароли в /root/dss-credentials-<ts>.txt\n  --keep-port                использовать сохранённый порт из /etc/dss.conf\n  --keep-passwords           не менять существующие пароли пользователя и root\n  --keep-script              не удалять локальную копию скрипта\n  --allow-unsynced-ntp       разрешить 2FA без синхронизации NTP\n  --force-container          разрешить запуск в контейнере\n  --rollback                 откатить изменения из последнего бэкапа\n  --yes                      не задавать подтверждающих вопросов\n  --quiet                    меньше информационного вывода\n\nПеременные окружения: DSS_LANG, NEW_SSH_PORT, PUBKEY, SKIP_UPGRADE, NETBIRD_OPEN_WEB, DSS_KEEP_SCRIPT, DEBUG, NO_COLOR'
+        MSG[cli_unknown]='Неизвестная опция: %s (см. --help)'
+        MSG[cli_missing_arg]='Для опции %s нужно значение'
+        MSG[cli_lang_invalid]='Неподдерживаемый язык: %s'
+        MSG[cli_key_file_missing]='Файл ключа не найден: %s'
+        MSG[err_locked]='Скрипт DSS уже запущен (блокировка: %s)'
+        MSG[err_rollback_meta]='Не найдены данные для отката в %s'
+        MSG[rollback_from]='Откат из бэкапа %s'
+        MSG[rollback_confirm]='Откатить изменения из %s? (y/n) [n]: '
+        MSG[rollback_cancelled]='Откат отменён.'
+        MSG[rollback_f2b_removed]='Удалён/восстановлен конфиг fail2ban DSS'
+        MSG[rollback_fw_removed]='Удалено правило фаервола: %s'
+        MSG[rollback_ufw_disabled]='UFW выключен (до запуска был неактивен)'
+        MSG[rollback_selinux_removed]='SELinux: порт %s снят'
+        MSG[rollback_sysctl_removed]='Удалён файл sysctl-харденинга'
+        MSG[dry_run_title]='DRY RUN — изменения НЕ вносятся'
+        MSG[dry_run_plan]='Планируемая конфигурация:'
+        MSG[dry_run_steps]='Будут выполнены шаги:'
+        MSG[dry_run_key_none]='SSH-ключ: не указан (будет запрошен интерактивно)'
+        MSG[dry_run_done]='Проверка завершена, ничего не изменено.'
+        MSG[dry_run_failed]='Проверка нашла проблемы.'
+        MSG[preflight_title]='Предварительные проверки'
+        MSG[preflight_ports]='Прослушиваемые порты:'
+        MSG[preflight_no_ss]='Утилита ss не найдена — порты не показаны'
+        MSG[preflight_fw]='Фаервол: %s'
+        MSG[preflight_ssh_ports]='Текущие порты SSH: %s'
+        MSG[fw_status_none]='не активен'
+        MSG[fw_status_ufw]='UFW активен'
+        MSG[fw_status_firewalld]='firewalld активен'
+        MSG[preflight_docker_warn]='Обнаружен Docker/Podman: опубликованные порты контейнеров могут обходить UFW!'
+        MSG[preflight_docker_hint]='Проверьте цепочку DOCKER-USER и правила фаервола после настройки.'
+        MSG[preflight_container]='Обнаружено контейнерное окружение: %s'
+        MSG[prompt_container_continue]='Продолжить в контейнере? (y/n) [n]: '
+        MSG[container_abort]='Запуск в контейнере отменён.'
+        MSG[preflight_disk]='Свободно на /: %s МБ'
+        MSG[preflight_disk_low]='Мало места на /: %s МБ (рекомендуется минимум 1024 МБ)'
+        MSG[preflight_no_pkg]='Не найден пакетный менеджер apt/dnf/yum'
+        MSG[preflight_no_route]='Не найден маршрут по умолчанию — установка пакетов может не сработать'
+        MSG[preflight_ok]='Предварительные проверки пройдены'
+        MSG[fw_confirm_existing]='Обнаружен активный фаервол или сервисы. Продолжить изменение настроек фаервола? (y/n) [y]: '
+        MSG[fw_skipped_by_user]='Изменение фаервола пропущено — откройте порт %s/tcp вручную!'
+        MSG[prompt_auto_updates]='Включить автообновления безопасности? (y/n) [n]: '
+        MSG[prompt_sysctl]='Применить sysctl-харденинг ядра? (y/n) [n]: '
+        MSG[step14]='Автообновления безопасности'
+        MSG[step15]='Sysctl-харденинг'
+        MSG[au_disabled]='Автообновления отключены (включаются флагом --auto-updates)'
+        MSG[au_installing]='Устанавливаю unattended-upgrades...'
+        MSG[au_configured_deb]='unattended-upgrades настроен и включён'
+        MSG[au_configured_rpm]='dnf-automatic настроен и включён'
+        MSG[au_unsupported]='Автообновления не поддерживаются в этой системе'
+        MSG[au_failed]='Не удалось настроить автообновления'
+        MSG[sysctl_disabled]='Sysctl-харденинг отключён (включается флагом --sysctl-hardening)'
+        MSG[sysctl_container_skip]='Обнаружен контейнер — sysctl-харденинг пропущен'
+        MSG[sysctl_applying]='Применяю sysctl-харденинг...'
+        MSG[sysctl_applied]='Sysctl-харденинг применён (%s)'
+        MSG[sysctl_partial]='Некоторые параметры sysctl не применились (см. %s)'
+        MSG[ntp_enabling]='Включаю синхронизацию времени (NTP)...'
+        MSG[ntp_installing]='Устанавливаю службу синхронизации времени...'
+        MSG[ntp_waiting]='Ожидаю синхронизацию NTP...'
+        MSG[ntp_sync_failed]='Время НЕ синхронизировано, а 2FA требует точного времени. Используйте --allow-unsynced-ntp для обхода.'
+        MSG[ntp_unsynced_override]='Время НЕ синхронизировано — продолжаю из-за --allow-unsynced-ntp'
+        MSG[passwords_kept]='Пароли оставлены без изменений (--keep-passwords)'
+        MSG[user_new_needs_password]='Пользователя %s ещё нет — для него будет сгенерирован пароль'
+        MSG[root_password_kept]='Пароль root оставлен без изменений'
+        MSG[user_password_kept]='Пароль пользователя оставлен без изменений'
+        MSG[value_unchanged]='без изменений'
+        MSG[state_saved]='Состояние сохранено в %s'
+        MSG[port_from_state]='Использую сохранённый порт SSH: %s'
+        MSG[port_state_busy]='Сохранённый порт %s занят — выберу новый'
+        MSG[pubkey_weak_rsa]='Внимание: ключ ssh-rsa устарел и слабый; рекомендуется ssh-ed25519'
+        MSG[pubkey_dss_rejected]='Ключи ssh-dss не поддерживаются. Используйте ssh-ed25519.'
+        MSG[pubkeys_loaded_file]='Загружено ключей из %s: %s'
+        MSG[pubkey_multiple_ok]='Проверено ключей: %s'
+        MSG[ga_confirm_skipped]='Подтверждение кода пропущено (введено -1) — попытка не засчитана'
+        MSG[ga_not_confirmed]='Код 2FA не подтверждён — попытка не засчитана'
+        MSG[auto_verify_title]='Автопроверка доступа'
+        MSG[auto_shadow_bad]='Неверный статус записи %s в /etc/shadow: %s'
+        MSG[auto_pass_hash_ok]='Хеш пароля проверен: %s'
+        MSG[auto_pass_hash_fail]='Хеш пароля НЕ совпал: %s'
+        MSG[auto_sudo_ok]='Пароль sudo проверен для %s'
+        MSG[auto_sudo_fail]='Проверка пароля sudo НЕ прошла для %s'
+        MSG[auto_root_ok]='Пароль root проверен (su)'
+        MSG[auto_root_fail]='Проверка пароля root НЕ прошла'
+        MSG[auto_ssh_ok]='SSH-вход проверен автоматически (порт %s, пользователь %s)'
+        MSG[auto_ssh_fail]='Автоматическая проверка SSH-входа НЕ прошла'
+        MSG[auto_ssh_skip]='Автопроверка SSH пропущена: %s'
+        MSG[auto_ssh_reason_tools]='нет ssh/ssh-keygen'
+        MSG[auto_ssh_reason_2fa]='не удалось сгенерировать TOTP-код'
+        MSG[auto_ssh_reason_connect]='не удалось подключиться к 127.0.0.1:%s'
+        MSG[auto_pty_skip]='PTY-проверка пропущена (%s)'
+        MSG[auto_pty_reason]='нет script/runuser/su'
+        MSG[auto_all_ok]='Все проверки доступа пройдены автоматически'
+        MSG[auto_partial]='Автопроверка неполная — рекомендуется ручная проверка'
+        MSG[final_auto_ok]='Доступ подтверждён автоматически — открывать новую сессию не нужно.'
+        MSG[totp_fail]='Не удалось сгенерировать TOTP-код'
+        MSG[auto_test_key_add_fail]='Не удалось добавить временный ключ для автопроверки'
+        MSG[signal_interrupted]='Прервано сигналом %s'
+        MSG[log_file_info]='Лог-файл: %s'
+        MSG[creds_saved]='Пароли сохранены в %s (chmod 600)'
+        MSG[creds_save_failed]='Не удалось сохранить файл с паролями'
+        MSG[report_saved]='Отчёт сохранён: %s'
+        MSG[netbird_key_file_missing]='Файл setup key NetBird не найден: %s'
+        MSG[netbird_key_loaded_file]='Setup key NetBird загружен из %s'
+        MSG[netbird_installer_bad]='Скачанный установщик NetBird не прошёл проверку синтаксиса'
+        MSG[netbird_systemd_hardened]='Для службы netbird применён systemd-харденинг'
+        MSG[f2b_nft_fallback]='Использую nftables-allports для fail2ban'
+        MSG[f2b_jail_written]='Конфиг fail2ban записан в %s'
         ;;
     en)
         MSG[app_title]='DSS %s — Default Security Server'
@@ -579,9 +761,6 @@ load_lang() {
         MSG[ga_install_failed]='google-authenticator failed to install. Re-run without 2FA or install it manually. Exiting (nothing changed).'
         MSG[ga_module_missing]='pam_google_authenticator.so module not found. Exiting (nothing changed).'
         MSG[ga_present]='google-authenticator and PAM module are present'
-        MSG[installing_oathtool]='Installing oathtool (OTP verification)...'
-        MSG[oathtool_present]='oathtool is available'
-        MSG[oathtool_missing]='oathtool failed to install — 2FA code will not be verified before enabling'
         MSG[ntp_synced]='Time is synchronized (NTP)'
         MSG[ntp_not_synced]='Time is NOT synchronized (timedatectl). 2FA codes may not work.'
         MSG[old_ssh_ports]='Current SSH port(s): %s'
@@ -681,11 +860,7 @@ load_lang() {
         MSG[try_2fa_save]='and SAVE the emergency scratch codes.'
         MSG[ga_error]='google-authenticator exited with an error'
         MSG[ga_file_missing]='File %s was not created'
-        MSG[oathtool_missing_tfa]='oathtool not available — code not verified, assuming 2FA is configured'
-        MSG[prompt_otp]='Enter the current 6-digit code from the app to verify: '
-        MSG[otp_ok]='Code is correct'
-        MSG[otp_wrong]='Wrong code. Check time on phone and server (timedatectl). Regenerating...'
-        MSG[otp_wrong_hint]='(delete the old server entry in your app before scanning again)'
+        MSG[otp_ok]='Code confirmed'
         MSG[tfa_mandatory]='2FA is mandatory (nullok removed from %s)'
         MSG[tfa_nullok_remove_failed]='Failed to remove nullok — check %s manually'
         MSG[tfa_not_configured_title]='2FA IS NOT CONFIGURED — login is KEY-ONLY now'
@@ -745,6 +920,113 @@ load_lang() {
         MSG[final_all_done]='All done. Host: %s.'
         MSG[final_script_done]='Script %s finished.'
         MSG[script_removed]='Local copy of the script removed.'
+        MSG[help_text]='DSS — Linux server initial security hardening script\n\nUsage: sudo bash dss.sh [options]\n\nOptions:\n  -h, --help                 show this help\n  --lang ru|en|zh            interface language\n  --user NAME                new user name (default userssh)\n  --port N                   SSH port (1024-65535)\n  --key-file PATH            public SSH key file (can be repeated)\n  --no-2fa                   do not enable 2FA\n  --netbird                  install NetBird\n  --netbird-key KEY          NetBird setup key\n  --netbird-key-file PATH    file with NetBird setup key\n  --skip-upgrade             skip system update\n  --auto-updates             enable automatic security updates\n  --sysctl-hardening         enable sysctl hardening\n  --dry-run, --check         check environment and show plan without changes\n  --save-creds               save passwords to /root/dss-credentials-<ts>.txt\n  --keep-port                use saved SSH port from /etc/dss.conf\n  --keep-passwords           do not change existing user and root passwords\n  --keep-script              do not delete local copy of the script\n  --allow-unsynced-ntp       allow 2FA without NTP synchronization\n  --force-container          allow running inside a container\n  --rollback                 roll back changes from the latest backup\n  --yes                      do not ask confirmation questions\n  --quiet                    less informational output\n\nEnvironment variables: DSS_LANG, NEW_SSH_PORT, PUBKEY, SKIP_UPGRADE, NETBIRD_OPEN_WEB, DSS_KEEP_SCRIPT, DEBUG, NO_COLOR'
+        MSG[cli_unknown]='Unknown option: %s (see --help)'
+        MSG[cli_missing_arg]='Option %s requires a value'
+        MSG[cli_lang_invalid]='Unsupported language: %s'
+        MSG[cli_key_file_missing]='Key file not found: %s'
+        MSG[err_locked]='Another DSS instance is already running (lock: %s)'
+        MSG[err_rollback_meta]='Rollback metadata not found in %s'
+        MSG[rollback_from]='Rollback from backup %s'
+        MSG[rollback_confirm]='Roll back changes from %s? (y/n) [n]: '
+        MSG[rollback_cancelled]='Rollback cancelled.'
+        MSG[rollback_f2b_removed]='fail2ban DSS config removed/restored'
+        MSG[rollback_fw_removed]='Firewall rule removed: %s'
+        MSG[rollback_ufw_disabled]='UFW disabled (was inactive before)'
+        MSG[rollback_selinux_removed]='SELinux: port %s unregistered'
+        MSG[rollback_sysctl_removed]='sysctl hardening file removed'
+        MSG[dry_run_title]='DRY RUN — no changes will be made'
+        MSG[dry_run_plan]='Planned configuration:'
+        MSG[dry_run_steps]='Steps that would be executed:'
+        MSG[dry_run_key_none]='SSH key: not provided (would be prompted)'
+        MSG[dry_run_done]='Dry run finished. No changes were made.'
+        MSG[dry_run_failed]='Dry run found problems.'
+        MSG[preflight_title]='Preflight checks'
+        MSG[preflight_ports]='Listening ports:'
+        MSG[preflight_no_ss]='ss utility not found — listening ports not shown'
+        MSG[preflight_fw]='Firewall: %s'
+        MSG[preflight_ssh_ports]='Current SSH ports: %s'
+        MSG[fw_status_none]='none active'
+        MSG[fw_status_ufw]='UFW active'
+        MSG[fw_status_firewalld]='firewalld active'
+        MSG[preflight_docker_warn]='Docker/Podman detected: container-published ports may bypass UFW!'
+        MSG[preflight_docker_hint]='Check the DOCKER-USER chain and firewall rules after setup.'
+        MSG[preflight_container]='Container environment detected: %s'
+        MSG[prompt_container_continue]='Continue inside a container? (y/n) [n]: '
+        MSG[container_abort]='Container run aborted.'
+        MSG[preflight_disk]='Free space on /: %s MB'
+        MSG[preflight_disk_low]='Low disk space on /: %s MB (minimum recommended 1024 MB)'
+        MSG[preflight_no_pkg]='No apt/dnf/yum package manager found'
+        MSG[preflight_no_route]='Default route not found — package installation may fail'
+        MSG[preflight_ok]='Preflight checks passed'
+        MSG[fw_confirm_existing]='Existing firewall or listening services detected. Continue changing firewall settings? (y/n) [y]: '
+        MSG[fw_skipped_by_user]='Firewall changes skipped — open port %s/tcp manually!'
+        MSG[prompt_auto_updates]='Enable automatic security updates? (y/n) [n]: '
+        MSG[prompt_sysctl]='Apply sysctl kernel hardening? (y/n) [n]: '
+        MSG[step14]='Automatic security updates'
+        MSG[step15]='Sysctl hardening'
+        MSG[au_disabled]='Automatic updates disabled (enable with --auto-updates)'
+        MSG[au_installing]='Installing unattended-upgrades...'
+        MSG[au_configured_deb]='unattended-upgrades configured and enabled'
+        MSG[au_configured_rpm]='dnf-automatic configured and enabled'
+        MSG[au_unsupported]='Automatic updates are not supported on this system'
+        MSG[au_failed]='Failed to configure automatic updates'
+        MSG[sysctl_disabled]='Sysctl hardening disabled (enable with --sysctl-hardening)'
+        MSG[sysctl_container_skip]='Container detected — sysctl hardening skipped'
+        MSG[sysctl_applying]='Applying sysctl hardening...'
+        MSG[sysctl_applied]='sysctl hardening applied (%s)'
+        MSG[sysctl_partial]='Some sysctl settings failed to apply (see %s)'
+        MSG[ntp_enabling]='Enabling time synchronization (NTP)...'
+        MSG[ntp_installing]='Installing a time synchronization service...'
+        MSG[ntp_waiting]='Waiting for NTP synchronization...'
+        MSG[ntp_sync_failed]='Time is NOT synchronized and 2FA requires accurate time. Use --allow-unsynced-ntp to override.'
+        MSG[ntp_unsynced_override]='Time is NOT synchronized — continuing due to --allow-unsynced-ntp'
+        MSG[passwords_kept]='Passwords left unchanged (--keep-passwords)'
+        MSG[user_new_needs_password]='User %s does not exist yet — a password will be generated'
+        MSG[root_password_kept]='Root password left unchanged'
+        MSG[user_password_kept]='User password left unchanged'
+        MSG[value_unchanged]='unchanged'
+        MSG[state_saved]='State saved to %s'
+        MSG[port_from_state]='Using saved SSH port: %s'
+        MSG[port_state_busy]='Saved port %s is busy — choosing a new one'
+        MSG[pubkey_weak_rsa]='Warning: ssh-rsa is legacy/weak; ssh-ed25519 is recommended'
+        MSG[pubkey_dss_rejected]='ssh-dss keys are not supported. Use ssh-ed25519.'
+        MSG[pubkeys_loaded_file]='Loaded keys from %s: %s'
+        MSG[pubkey_multiple_ok]='Keys validated: %s'
+        MSG[ga_confirm_skipped]='Code confirmation skipped (entered -1) — attempt not counted'
+        MSG[ga_not_confirmed]='2FA code was not confirmed — attempt not counted'
+        MSG[auto_verify_title]='Automatic access verification'
+        MSG[auto_shadow_bad]='Invalid /etc/shadow status for %s: %s'
+        MSG[auto_pass_hash_ok]='Password hash verified: %s'
+        MSG[auto_pass_hash_fail]='Password hash mismatch: %s'
+        MSG[auto_sudo_ok]='sudo password verified for %s'
+        MSG[auto_sudo_fail]='sudo password check FAILED for %s'
+        MSG[auto_root_ok]='root password verified (su)'
+        MSG[auto_root_fail]='root password check FAILED'
+        MSG[auto_ssh_ok]='SSH login verified automatically (port %s, user %s)'
+        MSG[auto_ssh_fail]='Automatic SSH login check FAILED'
+        MSG[auto_ssh_skip]='Automatic SSH check skipped: %s'
+        MSG[auto_ssh_reason_tools]='ssh/ssh-keygen not found'
+        MSG[auto_ssh_reason_2fa]='failed to generate TOTP code'
+        MSG[auto_ssh_reason_connect]='failed to connect to 127.0.0.1:%s'
+        MSG[auto_pty_skip]='PTY check skipped (%s)'
+        MSG[auto_pty_reason]='script/runuser/su not found'
+        MSG[auto_all_ok]='All access checks passed automatically'
+        MSG[auto_partial]='Automatic check incomplete — manual verification recommended'
+        MSG[final_auto_ok]='Access confirmed automatically — no need to open a new session.'
+        MSG[totp_fail]='Failed to generate TOTP code'
+        MSG[auto_test_key_add_fail]='Failed to add temporary key for auto-check'
+        MSG[signal_interrupted]='Interrupted by signal %s'
+        MSG[log_file_info]='Log file: %s'
+        MSG[creds_saved]='Credentials saved to %s (chmod 600)'
+        MSG[creds_save_failed]='Failed to save credentials file'
+        MSG[report_saved]='Report saved: %s'
+        MSG[netbird_key_file_missing]='NetBird setup key file not found: %s'
+        MSG[netbird_key_loaded_file]='NetBird setup key loaded from %s'
+        MSG[netbird_installer_bad]='Downloaded NetBird installer failed syntax check'
+        MSG[netbird_systemd_hardened]='systemd hardening applied to netbird service'
+        MSG[f2b_nft_fallback]='Using nftables-allports for fail2ban'
+        MSG[f2b_jail_written]='fail2ban config written to %s'
         ;;
     zh)
         MSG[app_title]='DSS %s — 默认安全服务器'
@@ -843,9 +1125,6 @@ load_lang() {
         MSG[ga_install_failed]='google-authenticator 安装失败。请禁用 2FA 后重新运行，或手动安装该软件包。退出（未做任何更改）。'
         MSG[ga_module_missing]='未找到 pam_google_authenticator.so 模块。退出（未做任何更改）。'
         MSG[ga_present]='google-authenticator 和 PAM 模块均已就绪'
-        MSG[installing_oathtool]='正在安装 oathtool（用于验证 OTP 验证码）...'
-        MSG[oathtool_present]='oathtool 可用'
-        MSG[oathtool_missing]='oathtool 安装失败 — 启用前不会验证 2FA 验证码'
         MSG[ntp_synced]='时间已同步（NTP）'
         MSG[ntp_not_synced]='时间未同步（timedatectl）。2FA 验证码可能无效。'
         MSG[old_ssh_ports]='当前 SSH 端口：%s'
@@ -945,11 +1224,7 @@ load_lang() {
         MSG[try_2fa_save]='并妥善保存紧急备用码（emergency scratch codes）。'
         MSG[ga_error]='google-authenticator 执行出错'
         MSG[ga_file_missing]='文件 %s 未创建'
-        MSG[oathtool_missing_tfa]='没有 oathtool — 不验证验证码，视为 2FA 已配置'
-        MSG[prompt_otp]='请输入应用中的当前 6 位验证码以确认：'
-        MSG[otp_ok]='验证码正确'
-        MSG[otp_wrong]='验证码错误。请检查手机和服务器时间（timedatectl）。正在重新生成...'
-        MSG[otp_wrong_hint]='（重新扫描前请在应用中删除该服务器的旧条目）'
+        MSG[otp_ok]='验证码已确认'
         MSG[tfa_mandatory]='2FA 已设为强制（已从 %s 移除 nullok）'
         MSG[tfa_nullok_remove_failed]='未能移除 nullok — 请手动检查 %s'
         MSG[tfa_not_configured_title]='2FA 未配置 — 当前仅允许密钥登录'
@@ -1009,6 +1284,113 @@ load_lang() {
         MSG[final_all_done]='全部完成。主机：%s。'
         MSG[final_script_done]='脚本 %s 已完成。'
         MSG[script_removed]='脚本的本地副本已删除。'
+        MSG[help_text]='DSS — Linux 服务器初始安全加固脚本\n\n用法：sudo bash dss.sh [选项]\n\n选项：\n  -h, --help                 显示此帮助\n  --lang ru|en|zh            界面语言\n  --user NAME                新用户名（默认 userssh）\n  --port N                   SSH 端口（1024-65535）\n  --key-file PATH            公钥文件（可重复指定）\n  --no-2fa                   不启用 2FA\n  --netbird                  安装 NetBird\n  --netbird-key KEY          NetBird setup key\n  --netbird-key-file PATH    包含 NetBird setup key 的文件\n  --skip-upgrade             跳过系统更新\n  --auto-updates             启用自动安全更新\n  --sysctl-hardening         启用 sysctl 加固\n  --dry-run, --check         检查环境并显示计划，不做更改\n  --save-creds               将密码保存到 /root/dss-credentials-<ts>.txt\n  --keep-port                使用 /etc/dss.conf 中保存的 SSH 端口\n  --keep-passwords           不修改现有用户和 root 密码\n  --keep-script              不删除脚本的本地副本\n  --allow-unsynced-ntp       允许在未同步 NTP 时启用 2FA\n  --force-container          允许在容器内运行\n  --rollback                 从最新备份回滚更改\n  --yes                      不询问确认问题\n  --quiet                    减少信息输出\n\n环境变量：DSS_LANG, NEW_SSH_PORT, PUBKEY, SKIP_UPGRADE, NETBIRD_OPEN_WEB, DSS_KEEP_SCRIPT, DEBUG, NO_COLOR'
+        MSG[cli_unknown]='未知选项：%s（参见 --help）'
+        MSG[cli_missing_arg]='选项 %s 需要一个值'
+        MSG[cli_lang_invalid]='不支持的语言：%s'
+        MSG[cli_key_file_missing]='未找到密钥文件：%s'
+        MSG[err_locked]='另一个 DSS 实例正在运行（锁：%s）'
+        MSG[err_rollback_meta]='在 %s 中未找到回滚元数据'
+        MSG[rollback_from]='从备份 %s 回滚'
+        MSG[rollback_confirm]='是否从 %s 回滚更改？(y/n) [n]：'
+        MSG[rollback_cancelled]='回滚已取消。'
+        MSG[rollback_f2b_removed]='已移除/恢复 fail2ban DSS 配置'
+        MSG[rollback_fw_removed]='已移除防火墙规则：%s'
+        MSG[rollback_ufw_disabled]='已禁用 UFW（之前未启用）'
+        MSG[rollback_selinux_removed]='SELinux：端口 %s 已注销'
+        MSG[rollback_sysctl_removed]='已移除 sysctl 加固文件'
+        MSG[dry_run_title]='试运行 — 不会做任何更改'
+        MSG[dry_run_plan]='计划配置：'
+        MSG[dry_run_steps]='将执行的步骤：'
+        MSG[dry_run_key_none]='SSH 密钥：未提供（将交互式提示）'
+        MSG[dry_run_done]='试运行完成，未做任何更改。'
+        MSG[dry_run_failed]='试运行发现问题。'
+        MSG[preflight_title]='预检查'
+        MSG[preflight_ports]='监听端口：'
+        MSG[preflight_no_ss]='未找到 ss 工具 — 无法显示监听端口'
+        MSG[preflight_fw]='防火墙：%s'
+        MSG[preflight_ssh_ports]='当前 SSH 端口：%s'
+        MSG[fw_status_none]='未启用'
+        MSG[fw_status_ufw]='UFW 已启用'
+        MSG[fw_status_firewalld]='firewalld 已启用'
+        MSG[preflight_docker_warn]='检测到 Docker/Podman：容器发布的端口可能绕过 UFW！'
+        MSG[preflight_docker_hint]='设置完成后请检查 DOCKER-USER 链和防火墙规则。'
+        MSG[preflight_container]='检测到容器环境：%s'
+        MSG[prompt_container_continue]='是否在容器中继续？(y/n) [n]：'
+        MSG[container_abort]='已取消容器中的运行。'
+        MSG[preflight_disk]='根分区可用空间：%s MB'
+        MSG[preflight_disk_low]='根分区空间不足：%s MB（建议至少 1024 MB）'
+        MSG[preflight_no_pkg]='未找到 apt/dnf/yum 包管理器'
+        MSG[preflight_no_route]='未找到默认路由 — 软件包安装可能失败'
+        MSG[preflight_ok]='预检查通过'
+        MSG[fw_confirm_existing]='检测到现有防火墙或监听服务。是否继续修改防火墙设置？(y/n) [y]：'
+        MSG[fw_skipped_by_user]='已跳过防火墙更改 — 请手动开放端口 %s/tcp！'
+        MSG[prompt_auto_updates]='是否启用自动安全更新？(y/n) [n]：'
+        MSG[prompt_sysctl]='是否应用 sysctl 内核加固？(y/n) [n]：'
+        MSG[step14]='自动安全更新'
+        MSG[step15]='Sysctl 加固'
+        MSG[au_disabled]='自动更新已禁用（使用 --auto-updates 启用）'
+        MSG[au_installing]='正在安装 unattended-upgrades...'
+        MSG[au_configured_deb]='unattended-upgrades 已配置并启用'
+        MSG[au_configured_rpm]='dnf-automatic 已配置并启用'
+        MSG[au_unsupported]='此系统不支持自动更新'
+        MSG[au_failed]='配置自动更新失败'
+        MSG[sysctl_disabled]='Sysctl 加固已禁用（使用 --sysctl-hardening 启用）'
+        MSG[sysctl_container_skip]='检测到容器 — 跳过 sysctl 加固'
+        MSG[sysctl_applying]='正在应用 sysctl 加固...'
+        MSG[sysctl_applied]='Sysctl 加固已应用（%s）'
+        MSG[sysctl_partial]='部分 sysctl 设置未能应用（见 %s）'
+        MSG[ntp_enabling]='正在启用时间同步（NTP）...'
+        MSG[ntp_installing]='正在安装时间同步服务...'
+        MSG[ntp_waiting]='正在等待 NTP 同步...'
+        MSG[ntp_sync_failed]='时间未同步，而 2FA 需要准确时间。可使用 --allow-unsynced-ntp 强制继续。'
+        MSG[ntp_unsynced_override]='时间未同步 — 因 --allow-unsynced-ntp 继续执行'
+        MSG[passwords_kept]='密码保持不变（--keep-passwords）'
+        MSG[user_new_needs_password]='用户 %s 尚不存在 — 将为其生成密码'
+        MSG[root_password_kept]='root 密码保持不变'
+        MSG[user_password_kept]='用户密码保持不变'
+        MSG[value_unchanged]='未更改'
+        MSG[state_saved]='状态已保存到 %s'
+        MSG[port_from_state]='使用已保存的 SSH 端口：%s'
+        MSG[port_state_busy]='已保存的端口 %s 被占用 — 将选择新端口'
+        MSG[pubkey_weak_rsa]='警告：ssh-rsa 已过时且较弱；建议使用 ssh-ed25519'
+        MSG[pubkey_dss_rejected]='不支持 ssh-dss 密钥。请使用 ssh-ed25519。'
+        MSG[pubkeys_loaded_file]='已从 %s 加载密钥：%s'
+        MSG[pubkey_multiple_ok]='已验证密钥数：%s'
+        MSG[ga_confirm_skipped]='已跳过验证码确认（输入 -1）— 本次尝试无效'
+        MSG[ga_not_confirmed]='2FA 验证码未确认 — 本次尝试无效'
+        MSG[auto_verify_title]='自动访问验证'
+        MSG[auto_shadow_bad]='%s 的 /etc/shadow 状态无效：%s'
+        MSG[auto_pass_hash_ok]='密码哈希已验证：%s'
+        MSG[auto_pass_hash_fail]='密码哈希不匹配：%s'
+        MSG[auto_sudo_ok]='%s 的 sudo 密码已验证'
+        MSG[auto_sudo_fail]='%s 的 sudo 密码验证失败'
+        MSG[auto_root_ok]='root 密码已验证（su）'
+        MSG[auto_root_fail]='root 密码验证失败'
+        MSG[auto_ssh_ok]='SSH 登录已自动验证（端口 %s，用户 %s）'
+        MSG[auto_ssh_fail]='自动 SSH 登录检查失败'
+        MSG[auto_ssh_skip]='已跳过自动 SSH 检查：%s'
+        MSG[auto_ssh_reason_tools]='未找到 ssh/ssh-keygen'
+        MSG[auto_ssh_reason_2fa]='无法生成 TOTP 验证码'
+        MSG[auto_ssh_reason_connect]='无法连接到 127.0.0.1:%s'
+        MSG[auto_pty_skip]='已跳过 PTY 检查（%s）'
+        MSG[auto_pty_reason]='未找到 script/runuser/su'
+        MSG[auto_all_ok]='所有访问检查已自动通过'
+        MSG[auto_partial]='自动检查不完整 — 建议手动验证'
+        MSG[final_auto_ok]='访问已自动确认 — 无需打开新会话。'
+        MSG[totp_fail]='无法生成 TOTP 验证码'
+        MSG[auto_test_key_add_fail]='无法为自动检查添加临时密钥'
+        MSG[signal_interrupted]='被信号 %s 中断'
+        MSG[log_file_info]='日志文件：%s'
+        MSG[creds_saved]='凭据已保存到 %s（chmod 600）'
+        MSG[creds_save_failed]='保存凭据文件失败'
+        MSG[report_saved]='报告已保存：%s'
+        MSG[netbird_key_file_missing]='未找到 NetBird setup key 文件：%s'
+        MSG[netbird_key_loaded_file]='已从 %s 加载 NetBird setup key'
+        MSG[netbird_installer_bad]='下载的 NetBird 安装程序未通过语法检查'
+        MSG[netbird_systemd_hardened]='已对 netbird 服务应用 systemd 加固'
+        MSG[f2b_nft_fallback]='fail2ban 使用 nftables-allports'
+        MSG[f2b_jail_written]='fail2ban 配置已写入 %s'
         ;;
     esac
 }
@@ -1020,12 +1402,29 @@ t() {
         # shellcheck disable=SC2059
         printf "$fmt" "$@"
     else
-        printf '%s' "$fmt"
+        printf '%b' "$fmt"
+    fi
+}
+
+_log_line() {
+    [ "$LOG_ENABLED" = 1 ] || return 0
+    printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1" >> "$LOG_FILE" 2>/dev/null || true
+}
+
+log_init() {
+    [ "$LOG_ENABLED" = 1 ] && return 0
+    if ( umask 077; : > "$LOG_FILE" ) 2>/dev/null; then
+        chmod 600 "$LOG_FILE" 2>/dev/null || true
+        LOG_ENABLED=1
+        _log_line "$(t log_file_info "$LOG_FILE")"
     fi
 }
 
 msg() {
-    printf '%s\n' "$(t "$@")"
+    local _out
+    _out="$(t "$@")"
+    printf '%s\n' "$_out"
+    _log_line "$_out"
 }
 
 prompt() {
@@ -1033,39 +1432,75 @@ prompt() {
 }
 
 heading() {
-    printf '\n%s%s%s\n' "$C_BOLD" "$(t "$@")" "$C_RESET"
+    local _out
+    _out="$(t "$@")"
+    printf '\n%s%s%s\n' "$C_BOLD" "$_out" "$C_RESET"
+    _log_line "== $_out =="
 }
 
 info() {
-    printf '%s[*]%s %s\n' "$C_CYAN" "$C_RESET" "$(t "$@")"
+    local _out
+    _out="$(t "$@")"
+    _log_line "[*] $_out"
+    [ "$QUIET" = 1 ] && return 0
+    printf '%s[*]%s %s\n' "$C_CYAN" "$C_RESET" "$_out"
 }
 
 ok() {
-    printf '%s[+]%s %s\n' "$C_GREEN" "$C_RESET" "$(t "$@")"
+    local _out
+    _out="$(t "$@")"
+    printf '%s[+]%s %s\n' "$C_GREEN" "$C_RESET" "$_out"
+    _log_line "[+] $_out"
 }
 
 warn() {
-    printf '%s[!]%s %s\n' "$C_YELLOW" "$C_RESET" "$(t "$@")"
+    local _out
+    _out="$(t "$@")"
+    printf '%s[!]%s %s\n' "$C_YELLOW" "$C_RESET" "$_out"
+    _log_line "[!] $_out"
 }
 
 err() {
-    printf '%s[✗]%s %s\n' "$C_RED" "$C_RESET" "$(t "$@")"
+    local _out
+    _out="$(t "$@")"
+    printf '%s[✗]%s %s\n' "$C_RED" "$C_RESET" "$_out"
+    _log_line "[x] $_out"
 }
 
 note() {
-    printf '    %s\n' "$(t "$@")"
+    local _out
+    _out="$(t "$@")"
+    _log_line "    $_out"
+    [ "$QUIET" = 1 ] && return 0
+    printf '    %s\n' "$_out"
 }
 
 ok_i() {
-    printf '    %s[+]%s %s\n' "$C_GREEN" "$C_RESET" "$(t "$@")"
+    local _out
+    _out="$(t "$@")"
+    printf '    %s[+]%s %s\n' "$C_GREEN" "$C_RESET" "$_out"
+    _log_line "    [+] $_out"
 }
 
 warn_i() {
-    printf '    %s[!]%s %s\n' "$C_YELLOW" "$C_RESET" "$(t "$@")"
+    local _out
+    _out="$(t "$@")"
+    printf '    %s[!]%s %s\n' "$C_YELLOW" "$C_RESET" "$_out"
+    _log_line "    [!] $_out"
 }
 
 kv() {
-    printf '  %s%-26s%s %s\n' "$C_DIM" "$(t "$1")" "$C_RESET" "$2"
+    local _label _val _logval
+    _label="$(t "$1")"
+    _val="$2"
+    _logval="$_val"
+    case "$1" in
+        label_password|label_root_password|label_password_sudo|label_root_password_console)
+            _logval="***"
+            ;;
+    esac
+    printf '  %s%-26s%s %s\n' "$C_DIM" "$_label" "$C_RESET" "$_val"
+    _log_line "  $_label $_logval"
 }
 
 banner() {
@@ -1074,6 +1509,7 @@ banner() {
     printf '  %s\n' "$(t banner_tagline)"
     printf '  %s%s%s: %s\n' "$C_DIM" "$(t label_host)" "$C_RESET" "$(hostname)"
     printf '%s━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━%s\n\n' "$C_CYAN" "$C_RESET"
+    _log_line "=== $(t app_title "$SCRIPT_VERSION") | $(t label_host): $(hostname) ==="
 }
 
 choose_language() {
@@ -1108,6 +1544,90 @@ choose_language() {
     load_lang "$LANG_CODE"
 }
 
+# Скрытый ввод (не эхо)
+ask_secret() {
+    local _v=""
+    if [ -c /dev/tty ] && [ -r /dev/tty ]; then
+        read -e -r -s _v </dev/tty || _v=""
+    elif [ -t 0 ]; then
+        read -e -r -s _v || _v=""
+    else
+        echo "[!] No TTY / Нет TTY / 没有 TTY: sudo bash dss.sh (not via pipe / не через pipe / 不要通过管道)"
+        exit 1
+    fi
+    printf '\n'
+    printf -v "$1" '%s' "$_v"
+}
+
+# Подтверждение да/нет (учитывает --yes и языки)
+confirm_default() {
+    local key="$1" default="${2:-n}" _ans=""
+    if [ "$ASSUME_YES" = 1 ]; then
+        return 0
+    fi
+    prompt "$key"
+    ask _ans
+    _ans="${_ans,,}"
+    if [ "$default" = "y" ]; then
+        case "$_ans" in
+            n|no|н|нет|not|否|不) return 1 ;;
+            *) return 0 ;;
+        esac
+    else
+        case "$_ans" in
+            y|yes|д|да|是|好) return 0 ;;
+            *) return 1 ;;
+        esac
+    fi
+}
+
+cleanup_auto_test() {
+    [ "$AUTO_TEST_ACTIVE" = 1 ] || return 0
+    AUTO_TEST_ACTIVE=0
+    if [ -n "$AUTO_TEST_AK_FILE" ] && [ -n "$AUTO_TEST_AK_BACKUP" ] && [ -f "$AUTO_TEST_AK_BACKUP" ]; then
+        cat "$AUTO_TEST_AK_BACKUP" > "$AUTO_TEST_AK_FILE" 2>/dev/null || true
+        if [ -n "$NEW_USER_NAME" ] && [ -n "$USER_GROUP" ]; then
+            chown "${NEW_USER_NAME}:${USER_GROUP}" "$AUTO_TEST_AK_FILE" 2>/dev/null || true
+        fi
+        chmod 600 "$AUTO_TEST_AK_FILE" 2>/dev/null || true
+    fi
+    if [ -n "$AUTO_TEST_DIR" ]; then
+        rm -rf "$AUTO_TEST_DIR" 2>/dev/null || true
+    fi
+    AUTO_TEST_DIR=""
+    AUTO_TEST_AK_BACKUP=""
+}
+
+save_credentials() {
+    [ "$SAVE_CREDS" = 1 ] || return 0
+    [ "${CREDS_FILE_SAVED:-0}" = 1 ] && return 0
+    local _tmp
+    _tmp="$( (umask 077; mktemp /root/.dss-creds.XXXXXX) 2>/dev/null || true )"
+    if [ -z "$_tmp" ]; then
+        warn creds_save_failed
+        return 0
+    fi
+    chmod 600 "$_tmp" 2>/dev/null || true
+    {
+        printf 'host=%s\n' "$(hostname)"
+        printf 'ssh_port=%s\n' "$NEW_SSH_PORT"
+        printf 'user=%s\n' "$NEW_USER_NAME"
+        printf 'user_password=%s\n' "$USER_PASSWORD"
+        printf 'root_password=%s\n' "$ROOT_PASSWORD"
+        printf 'backup_dir=%s\n' "$BACKUP_DIR"
+    } > "$_tmp" 2>/dev/null || { rm -f "$_tmp"; warn creds_save_failed; return 0; }
+    chmod 600 "$_tmp" 2>/dev/null || true
+    if mv -f "$_tmp" "$CREDS_FILE" 2>/dev/null; then
+        chmod 600 "$CREDS_FILE" 2>/dev/null || true
+        sync "$CREDS_FILE" 2>/dev/null || true
+        CREDS_FILE_SAVED=1
+        ok creds_saved "$CREDS_FILE"
+    else
+        rm -f "$_tmp"
+        warn creds_save_failed
+    fi
+}
+
 # =============================================================================
 # Функции
 # =============================================================================
@@ -1118,6 +1638,7 @@ step() {
     title="$(t "$key")"
     LAST_STEP="$title"
     printf '\n%s━━━ [%02d/%02d] %s ━━━%s\n' "$C_BOLD$C_GREEN" "$num" "$TOTAL_STEPS" "$title" "$C_RESET"
+    _log_line "--- [$num/$TOTAL_STEPS] $title ---"
 }
 
 # Бэкап файла с сохранением пути: /etc/ssh/sshd_config -> $BACKUP_DIR/etc/ssh/sshd_config
@@ -1131,7 +1652,7 @@ backup_file() {
     echo "$f" >> "$BACKUP_DIR/.files"
 }
 
-# Откат конфигурации SSH/PAM/socket к исходному состоянию
+# Откат конфигурации SSH/PAM/socket, fail2ban, фаервола, SELinux и sysctl
 rollback_ssh() {
     if [ "$ROLLBACK_DONE" = 1 ]; then
         return 0
@@ -1165,6 +1686,38 @@ rollback_ssh() {
             warn_i rollback_service_failed "$SSH_SERVICE" "$SSH_SERVICE"
         fi
     fi
+
+    # fail2ban: удалить созданный/восстановленный файл DSS
+    if [ "$F2B_JAIL_CREATED" = 1 ]; then
+        if [ "${F2B_JAIL_BACKED_UP:-0}" != 1 ]; then
+            rm -f "$F2B_JAIL_FILE" 2>/dev/null
+        fi
+        if systemctl is-active --quiet fail2ban 2>/dev/null; then
+            fail2ban-client reload >/dev/null 2>&1 || systemctl restart fail2ban >/dev/null 2>&1
+        fi
+        ok_i rollback_f2b_removed
+    fi
+
+    # фаервол: удалить только правила, добавленные скриптом
+    if [ -n "$FW_ADDED_UFW_RULES" ]; then
+        for _rule in $FW_ADDED_UFW_RULES; do
+            ufw --force delete allow "$_rule" >/dev/null 2>&1
+            ok_i rollback_fw_removed "$_rule"
+        done
+    fi
+    if [ -n "$FW_ADDED_FW_PORTS" ]; then
+        for _port in $FW_ADDED_FW_PORTS; do
+            firewall-cmd --permanent --remove-port="$_port" >/dev/null 2>&1
+            ok_i rollback_fw_removed "$_port"
+        done
+        firewall-cmd --reload >/dev/null 2>&1
+    fi
+    if [ "$FIREWALL" = "ufw" ] && [ "${PRE_UFW_ACTIVE:-0}" != 1 ] && ufw status 2>/dev/null | grep -q "Status: active"; then
+        ufw --force disable >/dev/null 2>&1
+        ok_i rollback_ufw_disabled
+    fi
+
+    # старые порты SSH
     if [ -n "$OLD_SSH_PORTS" ]; then
         if [ "$FIREWALL" = "ufw" ] && ufw status 2>/dev/null | grep -q "Status: active"; then
             for _p in $OLD_SSH_PORTS; do
@@ -1179,6 +1732,28 @@ rollback_ssh() {
             ok_i rollback_firewalld_ports "$OLD_SSH_PORTS"
         fi
     fi
+
+    # SELinux: снять добавленный порт
+    if [ "$SELINUX_PORT_ADDED" = 1 ] && command -v semanage >/dev/null 2>&1; then
+        semanage port -d -t ssh_port_t -p tcp "$NEW_SSH_PORT" >/dev/null 2>&1
+        ok_i rollback_selinux_removed "$NEW_SSH_PORT"
+    fi
+
+    # sysctl-харденинг: удалить созданный файл
+    if [ "$SYSCTL_CREATED" = 1 ]; then
+        rm -f "$SYSCTL_FILE" 2>/dev/null
+        sysctl --system >/dev/null 2>&1 || true
+        ok_i rollback_sysctl_removed
+    fi
+
+    # созданные файлы автообновлений
+    if [ -n "${AUTO_UPDATES_FILES_CREATED:-}" ]; then
+        for _f in $AUTO_UPDATES_FILES_CREATED; do
+            rm -f "$_f" 2>/dev/null
+            ok_i rollback_fw_removed "$_f"
+        done
+    fi
+
     warn rollback_done "${OLD_SSH_PORTS:-22}"
     note rollback_kept
 }
@@ -1202,6 +1777,7 @@ emergency_creds() {
     kv label_backups "$BACKUP_DIR"
     printf '%s━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━%s\n' "$C_RED" "$C_RESET"
     CREDS_SHOWN=1
+    save_credentials
 }
 
 on_error() {
@@ -1216,14 +1792,22 @@ on_error() {
 # Срабатывает при ЛЮБОМ выходе:
 #  - если SSH уже изменён, но не применён успешно — откат
 #  - если пароли сменены, но не выведены — выводим
-#  - удаляем временную копию скрипта, созданную при перезапуске через pipe
+#  - чистим временные файлы автопроверки и копию скрипта из pipe
 on_exit() {
     local rc=$?
     trap - ERR
+    cleanup_auto_test
+    rm -f "${_ga_log:-}" 2>/dev/null || true
+    if [ -n "${INTERRUPTED:-}" ]; then
+        warn signal_interrupted "$INTERRUPTED"
+    fi
     if [ "$rc" -ne 0 ] && [ "$SSH_CHANGED" = 1 ] && [ "$SSH_APPLIED_OK" != 1 ]; then
         rollback_ssh
     fi
     emergency_creds
+    if [ "${LOCK_DIR_CREATED:-0}" = 1 ] && [ -n "${LOCK_DIR:-}" ]; then
+        rmdir "$LOCK_DIR" 2>/dev/null || true
+    fi
     if [ "${DSS_REEXEC:-}" = 1 ] && [ -z "${DSS_KEEP_SCRIPT:-}" ]; then
         case "${BASH_SOURCE[0]:-}" in
             /tmp/dss.*.sh) rm -f "${BASH_SOURCE[0]}" 2>/dev/null || true ;;
@@ -1233,6 +1817,9 @@ on_exit() {
 
 trap on_error ERR
 trap on_exit EXIT
+trap 'INTERRUPTED=INT; exit 130' INT
+trap 'INTERRUPTED=TERM; exit 143' TERM
+trap 'INTERRUPTED=HUP; exit 129' HUP
 
 # Всегда читаем с TTY
 ask() {
@@ -1250,8 +1837,376 @@ ask() {
     printf -v "$1" '%s' "$_v"
 }
 
-# Выбор языка (1/2/3 или DSS_LANG=ru|en|zh)
+# ---------- CLI, состояние, lock, preflight ----------
+_prescan_lang() {
+    local _prev="" _arg
+    for _arg in "$@"; do
+        if [ "$_prev" = "--lang" ]; then
+            DSS_LANG="$_arg"
+            _prev=""
+            continue
+        fi
+        case "$_arg" in
+            --lang) _prev="--lang" ;;
+            --lang=*) DSS_LANG="${_arg#*=}" ;;
+            -h|--help) SHOW_HELP=1 ;;
+        esac
+    done
+    return 0
+}
+
+_load_key_file() {
+    local _f="$1" _ln _count=0
+    if [ ! -r "$_f" ]; then
+        err cli_key_file_missing "$_f"
+        exit 2
+    fi
+    while IFS= read -r _ln || [ -n "$_ln" ]; do
+        _ln="${_ln//$'\r'/}"
+        [ -z "$_ln" ] && continue
+        case "$_ln" in
+            \#*) continue ;;
+        esac
+        PUBKEY_LIST+=("$_ln")
+        _count=$((_count + 1))
+    done < "$_f"
+    if [ "$_count" -gt 0 ]; then
+        ok pubkeys_loaded_file "$_f" "$_count"
+    fi
+}
+
+parse_cli_args() {
+    local _arg _val
+    POSITIONAL_ARGS=()
+    while [ "$#" -gt 0 ]; do
+        _arg="$1"
+        shift
+        case "$_arg" in
+            --lang)
+                if [ "$#" -lt 1 ]; then err cli_missing_arg "$_arg"; exit 2; fi
+                shift
+                ;;
+            --lang=*|-h|--help) ;;
+            --user)
+                if [ "$#" -lt 1 ]; then err cli_missing_arg "$_arg"; exit 2; fi
+                OPT_USER="$1"; shift
+                ;;
+            --user=*) OPT_USER="${_arg#*=}" ;;
+            --port)
+                if [ "$#" -lt 1 ]; then err cli_missing_arg "$_arg"; exit 2; fi
+                NEW_SSH_PORT="$1"; shift
+                ;;
+            --port=*) NEW_SSH_PORT="${_arg#*=}" ;;
+            --key-file)
+                if [ "$#" -lt 1 ]; then err cli_missing_arg "$_arg"; exit 2; fi
+                _load_key_file "$1"; shift
+                ;;
+            --key-file=*) _load_key_file "${_arg#*=}" ;;
+            --no-2fa) OPT_2FA="n" ;;
+            --2fa) OPT_2FA="y" ;;
+            --netbird) OPT_NETBIRD="y" ;;
+            --no-netbird) OPT_NETBIRD="n" ;;
+            --netbird-key)
+                if [ "$#" -lt 1 ]; then err cli_missing_arg "$_arg"; exit 2; fi
+                OPT_NETBIRD_KEY="$1"; shift
+                ;;
+            --netbird-key=*) OPT_NETBIRD_KEY="${_arg#*=}" ;;
+            --netbird-key-file)
+                if [ "$#" -lt 1 ]; then err cli_missing_arg "$_arg"; exit 2; fi
+                OPT_NETBIRD_KEY_FILE="$1"; shift
+                ;;
+            --netbird-key-file=*) OPT_NETBIRD_KEY_FILE="${_arg#*=}" ;;
+            --skip-upgrade) SKIP_UPGRADE=1 ;;
+            --auto-updates) OPT_AUTO_UPDATES="y" ;;
+            --no-auto-updates) OPT_AUTO_UPDATES="n" ;;
+            --sysctl-hardening) OPT_SYSCTL="y" ;;
+            --no-sysctl) OPT_SYSCTL="n" ;;
+            --dry-run|--check) DRY_RUN=1 ;;
+            --save-creds) SAVE_CREDS=1 ;;
+            --keep-port) OPT_KEEP_PORT=1 ;;
+            --keep-passwords) OPT_KEEP_PASSWORDS=1 ;;
+            --keep-script) DSS_KEEP_SCRIPT=1 ;;
+            --allow-unsynced-ntp) OPT_ALLOW_UNSYNCED_NTP=1 ;;
+            --force-container) OPT_FORCE_CONTAINER=1 ;;
+            --rollback) OPT_ROLLBACK=1 ;;
+            --yes) ASSUME_YES=1 ;;
+            --quiet) QUIET=1 ;;
+            --)
+                while [ "$#" -gt 0 ]; do POSITIONAL_ARGS+=("$1"); shift; done
+                ;;
+            -*)
+                err cli_unknown "$_arg"
+                exit 2
+                ;;
+            *) POSITIONAL_ARGS+=("$_arg") ;;
+        esac
+    done
+    if [ "${#POSITIONAL_ARGS[@]}" -gt 0 ] && [ -z "${PUBKEY:-}" ]; then
+        PUBKEY="${POSITIONAL_ARGS[0]}"
+    fi
+}
+
+acquire_lock() {
+    if command -v flock >/dev/null 2>&1; then
+        if ! exec 9>"$LOCK_FILE" 2>/dev/null; then
+            err err_locked "$LOCK_FILE"
+            exit 1
+        fi
+        if ! flock -n 9; then
+            err err_locked "$LOCK_FILE"
+            exit 1
+        fi
+    else
+        LOCK_DIR="/run/dss.lock.d"
+        if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+            err err_locked "$LOCK_DIR"
+            exit 1
+        fi
+        LOCK_DIR_CREATED=1
+    fi
+}
+
+load_state() {
+    [ -r "$STATE_FILE" ] || return 0
+    local _line
+    while IFS= read -r _line || [ -n "$_line" ]; do
+        _line="${_line//$'\r'/}"
+        case "$_line" in
+            DSS_PORT=*) SAVED_PORT="${_line#DSS_PORT=}" ;;
+        esac
+    done < "$STATE_FILE"
+    return 0
+}
+
+save_state() {
+    local _tmp
+    _tmp="$( (umask 077; mktemp /etc/.dss.conf.XXXXXX) 2>/dev/null || true )"
+    [ -z "$_tmp" ] && return 0
+    {
+        printf 'DSS_USER=%s\n' "$NEW_USER_NAME"
+        printf 'DSS_PORT=%s\n' "$NEW_SSH_PORT"
+        printf 'DSS_2FA=%s\n' "$ENABLE_2FA"
+        printf 'DSS_NETBIRD=%s\n' "$ENABLE_NETBIRD"
+    } > "$_tmp" 2>/dev/null || { rm -f "$_tmp"; return 0; }
+    if mv -f "$_tmp" "$STATE_FILE" 2>/dev/null; then
+        chmod 600 "$STATE_FILE" 2>/dev/null || true
+        sync "$STATE_FILE" 2>/dev/null || true
+        ok state_saved "$STATE_FILE"
+    else
+        rm -f "$_tmp"
+    fi
+}
+
+write_rollback_meta() {
+    mkdir -p "$BACKUP_DIR" 2>/dev/null || true
+    local _mf="$BACKUP_DIR/rollback.meta"
+    {
+        printf 'OLD_SSH_PORTS=%q\n' "$OLD_SSH_PORTS"
+        printf 'NEW_SSH_PORT=%q\n' "$NEW_SSH_PORT"
+        printf 'FIREWALL=%q\n' "$FIREWALL"
+        printf 'FW_ADDED_UFW_RULES=%q\n' "$FW_ADDED_UFW_RULES"
+        printf 'FW_ADDED_FW_PORTS=%q\n' "$FW_ADDED_FW_PORTS"
+        printf 'PRE_UFW_ACTIVE=%q\n' "$PRE_UFW_ACTIVE"
+        printf 'F2B_JAIL_CREATED=%q\n' "$F2B_JAIL_CREATED"
+        printf 'F2B_JAIL_BACKED_UP=%q\n' "$F2B_JAIL_BACKED_UP"
+        printf 'SELINUX_PORT_ADDED=%q\n' "$SELINUX_PORT_ADDED"
+        printf 'SYSCTL_CREATED=%q\n' "$SYSCTL_CREATED"
+        printf 'AUTO_UPDATES_FILES_CREATED=%q\n' "$AUTO_UPDATES_FILES_CREATED"
+        printf 'SOCKET_SWITCHED=%q\n' "$SOCKET_SWITCHED"
+        printf 'SOCKET_UNIT=%q\n' "$SOCKET_UNIT"
+        printf 'SSH_SERVICE=%q\n' "$SSH_SERVICE"
+        printf 'SSH_SERVICE_WAS_ENABLED=%q\n' "$SSH_SERVICE_WAS_ENABLED"
+        printf 'SSH_RESTARTED=%q\n' "$SSH_RESTARTED"
+    } > "$_mf" 2>/dev/null || true
+    chmod 600 "$_mf" 2>/dev/null || true
+    sync "$_mf" 2>/dev/null || true
+}
+
+run_manual_rollback() {
+    local _latest="" _ans="" _d
+    for _d in $(ls -1dt /root/dss-backup-* 2>/dev/null || true); do
+        if [ -f "$_d/rollback.meta" ]; then
+            _latest="$_d"
+            break
+        fi
+    done
+    if [ -z "$_latest" ]; then
+        err err_rollback_meta "/root/dss-backup-*"
+        exit 1
+    fi
+    BACKUP_DIR="$_latest"
+    # shellcheck disable=SC1090
+    . "$BACKUP_DIR/rollback.meta"
+    echo ""
+    warn rollback_from "$BACKUP_DIR"
+    if [ "$ASSUME_YES" != 1 ]; then
+        prompt rollback_confirm "$BACKUP_DIR"
+        ask _ans
+        case "${_ans,,}" in
+            y|yes|д|да|是|好) ;;
+            *) msg rollback_cancelled; exit 0 ;;
+        esac
+    fi
+    ROLLBACK_DONE=0
+    rollback_ssh
+    exit 0
+}
+
+preflight_checks() {
+    local _free_kb _free_mb _virt _fwst="" _ports_out=""
+    heading preflight_title
+    _free_kb="$(df -Pk / 2>/dev/null | awk 'NR==2{print $4}' || true)"
+    if [[ "$_free_kb" =~ ^[0-9]+$ ]]; then
+        _free_mb=$((_free_kb / 1024))
+        if [ "$_free_mb" -lt 1024 ]; then
+            warn preflight_disk_low "$_free_mb"
+        else
+            ok preflight_disk "$_free_mb"
+        fi
+    fi
+    if ! command -v apt-get >/dev/null 2>&1 && ! command -v dnf >/dev/null 2>&1 && ! command -v yum >/dev/null 2>&1; then
+        warn preflight_no_pkg
+    fi
+    if command -v ip >/dev/null 2>&1; then
+        if ! ip route show default 2>/dev/null | grep -q .; then
+            warn preflight_no_route
+        fi
+    fi
+    if command -v systemd-detect-virt >/dev/null 2>&1; then
+        _virt="$(systemd-detect-virt --container 2>/dev/null || true)"
+        if [ -n "$_virt" ] && [ "$_virt" != "none" ]; then
+            warn preflight_container "$_virt"
+            if [ "$OPT_FORCE_CONTAINER" != 1 ] && [ "$DRY_RUN" != 1 ]; then
+                if ! confirm_default prompt_container_continue n; then
+                    err container_abort
+                    exit 1
+                fi
+            fi
+        fi
+    fi
+    info preflight_ports
+    if command -v ss >/dev/null 2>&1; then
+        _ports_out="$(ss -tulpn 2>/dev/null | awk 'NR>1' | head -n 40 || true)"
+        if [ -n "$_ports_out" ]; then
+            [ "$QUIET" = 1 ] || printf '%s\n' "$_ports_out"
+            _log_line "$_ports_out"
+        fi
+        if ss -tulpn 2>/dev/null | awk 'NR>1' | grep -v 'sshd' | grep -Ev '127\.|::1|%lo' | grep -q .; then
+            PRE_HAS_LISTENERS=1
+        fi
+    else
+        warn preflight_no_ss
+    fi
+    if systemctl is-active --quiet firewalld 2>/dev/null; then PRE_FIREWALLD_ACTIVE=1; fi
+    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then PRE_UFW_ACTIVE=1; fi
+    if [ "$PRE_FIREWALLD_ACTIVE" = 1 ]; then
+        _fwst="$(t fw_status_firewalld)"
+    elif [ "$PRE_UFW_ACTIVE" = 1 ]; then
+        _fwst="$(t fw_status_ufw)"
+    else
+        _fwst="$(t fw_status_none)"
+    fi
+    ok preflight_fw "$_fwst"
+    if command -v docker >/dev/null 2>&1 || command -v podman >/dev/null 2>&1; then
+        DOCKER_PRESENT=1
+        warn preflight_docker_warn
+        note preflight_docker_hint
+    fi
+    ok preflight_ok
+    return 0
+}
+
+run_dry_run() {
+    local _key_count="${#PUBKEY_LIST[@]}" _user _2fa _nb _auto _sys _port _i _title
+    _user="${OPT_USER:-userssh}"
+    _2fa="${OPT_2FA:-y}"
+    _nb="${OPT_NETBIRD:-n}"
+    _auto="${OPT_AUTO_UPDATES:-n}"
+    _sys="${OPT_SYSCTL:-n}"
+    [ -n "${PUBKEY:-}" ] && _key_count=$((_key_count + 1))
+    if ! [[ "$_user" =~ ^[a-zA-Z_][a-zA-Z0-9_-]{0,31}$ ]] || [ "$_user" = "root" ]; then
+        err err_invalid_login "$_user"
+        exit 1
+    fi
+    if [ -n "${NEW_SSH_PORT:-}" ]; then
+        if ! [[ "$NEW_SSH_PORT" =~ ^[0-9]+$ ]] || [ "$NEW_SSH_PORT" -lt 1024 ] || [ "$NEW_SSH_PORT" -gt 65535 ]; then
+            err err_port_range
+            exit 1
+        fi
+    fi
+    load_state
+    _port="${NEW_SSH_PORT:-}"
+    if [ -z "$_port" ] && [ "$OPT_KEEP_PORT" = 1 ] && [ -n "$SAVED_PORT" ]; then
+        _port="$SAVED_PORT"
+    fi
+    if [ -z "$_port" ]; then _port="random"; fi
+    printf '\n%s%s%s\n' "$C_BOLD$C_CYAN" "$(t dry_run_title)" "$C_RESET"
+    msg dry_run_plan
+    kv label_login "$_user"
+    kv label_ssh_port "$_port"
+    kv sum_2fa_label "$_2fa"
+    kv sum_netbird "$_nb"
+    kv step14 "$_auto"
+    kv step15 "$_sys"
+    if [ "$_key_count" -gt 0 ]; then
+        local _all_keys=() _k _kt
+        if [ "${#PUBKEY_LIST[@]}" -gt 0 ]; then _all_keys+=("${PUBKEY_LIST[@]}"); fi
+        if [ -n "${PUBKEY:-}" ]; then _all_keys+=("$PUBKEY"); fi
+        for _k in "${_all_keys[@]}"; do
+            _k="${_k//$'\r'/}"
+            if printf '%s' "$_k" | grep -q "PRIVATE KEY"; then
+                err pubkey_private
+                exit 1
+            fi
+            if command -v ssh-keygen >/dev/null 2>&1; then
+                _kt="$(mktemp)"
+                printf '%s\n' "$_k" > "$_kt"
+                if ! ssh-keygen -l -f "$_kt" >/dev/null 2>&1; then
+                    rm -f "$_kt"
+                    err pubkey_invalid
+                    exit 1
+                fi
+                rm -f "$_kt"
+            fi
+        done
+        ok pubkey_multiple_ok "$_key_count"
+    else
+        note dry_run_key_none
+    fi
+    preflight_checks
+    msg dry_run_steps
+    for _i in $(seq 1 "$TOTAL_STEPS"); do
+        _title="$(t "step$_i")"
+        printf '  %2d. %s\n' "$_i" "$_title"
+    done
+    ok dry_run_done
+}
+
+# ---------- Выбор языка ----------
+SHOW_HELP=0
+_prescan_lang "$@"
+if [ "$SHOW_HELP" = 1 ]; then
+    case "${DSS_LANG:-}" in
+        ru) load_lang ru ;;
+        zh|cn) load_lang zh ;;
+        *) load_lang en ;;
+    esac
+    msg help_text
+    exit 0
+fi
+if [ -n "${DSS_LANG:-}" ]; then
+    case "${DSS_LANG,,}" in
+        ru|en|zh|cn|1|2|3) ;;
+        *)
+            load_lang en
+            err cli_lang_invalid "$DSS_LANG"
+            exit 2
+            ;;
+    esac
+fi
 choose_language
+LAST_STEP="$(t step_prepare)"
+parse_cli_args "$@"
 LAST_STEP="$(t step_prepare)"
 
 # apt/dpkg занят? Работает и без fuser.
@@ -1343,6 +2298,338 @@ port_listening() {
     return 2
 }
 
+# Проверка, что порт слушает именно sshd (для повторного запуска на том же порту)
+port_owned_by_sshd() {
+    local p="$1"
+    if command -v ss >/dev/null 2>&1; then
+        if ss -tlnp 2>/dev/null | awk -v p="$p" 'tolower($0) ~ ("[:.]" p "[[:space:]]") && tolower($0) ~ /sshd/ {found=1} END{exit !found}'; then
+            return 0
+        fi
+    fi
+    return 1
+}
+
+ensure_ntp_sync() {
+    local _i
+    if command -v timedatectl >/dev/null 2>&1; then
+        info ntp_enabling
+        timedatectl set-ntp true >/dev/null 2>&1 || true
+        if ! systemctl is-active --quiet systemd-timesyncd 2>/dev/null \
+            && ! systemctl is-active --quiet chronyd 2>/dev/null \
+            && ! systemctl is-active --quiet ntp 2>/dev/null; then
+            info ntp_installing
+            if command -v apt-get >/dev/null 2>&1; then
+                pkg_install systemd-timesyncd >/dev/null 2>&1 || pkg_install chrony >/dev/null 2>&1 || true
+            else
+                pkg_install chrony >/dev/null 2>&1 || true
+            fi
+            systemctl enable --now systemd-timesyncd >/dev/null 2>&1 \
+                || systemctl enable --now chronyd >/dev/null 2>&1 \
+                || systemctl enable --now ntp >/dev/null 2>&1 || true
+            timedatectl set-ntp true >/dev/null 2>&1 || true
+        fi
+        if timedatectl show -p NTPSynchronized --value 2>/dev/null | grep -qi yes; then
+            ok ntp_synced
+            return 0
+        fi
+        info ntp_waiting
+        for _i in $(seq 1 30); do
+            sleep 2
+            if timedatectl show -p NTPSynchronized --value 2>/dev/null | grep -qi yes; then
+                ok ntp_synced
+                return 0
+            fi
+        done
+    elif command -v chronyc >/dev/null 2>&1; then
+        if chronyc tracking 2>/dev/null | grep -qi 'Leap status.*Normal'; then
+            ok ntp_synced
+            return 0
+        fi
+    fi
+    if [ "$OPT_ALLOW_UNSYNCED_NTP" = 1 ]; then
+        warn ntp_unsynced_override
+        return 0
+    fi
+    err ntp_sync_failed
+    return 1
+}
+
+# Проверка пароля по хешу /etc/shadow (fallback, если PTY недоступен)
+shadow_verify_password() {
+    local _user="$1" _pw="$2" _hash=""
+    _hash="$(getent shadow "$_user" 2>/dev/null | cut -d: -f2 || true)"
+    [ -n "$_hash" ] || return 1
+    case "$_hash" in
+        \!*|\**|'') return 1 ;;
+    esac
+    if command -v perl >/dev/null 2>&1; then
+        printf '%s' "$_pw" | perl -e 'my $pw=do{local $/;<STDIN>}; my $h=$ARGV[0]; exit((crypt($pw,$h) eq $h) ? 0 : 1);' "$_hash" 2>/dev/null
+        return $?
+    fi
+    return 2
+}
+
+# Проверка пароля sudo через PAM/PTY (без вывода пароля)
+pty_check_sudo() {
+    local _user="$1" _pw="$2" _rc=0
+    command -v script >/dev/null 2>&1 || return 2
+    command -v runuser >/dev/null 2>&1 || return 2
+    if command -v timeout >/dev/null 2>&1; then
+        printf '%s\n' "$_pw" | timeout 15 script -qec "runuser -u $_user -- sudo -S -k -v" /dev/null >/dev/null 2>&1
+        _rc=$?
+    else
+        printf '%s\n' "$_pw" | script -qec "runuser -u $_user -- sudo -S -k -v" /dev/null >/dev/null 2>&1
+        _rc=$?
+    fi
+    return $_rc
+}
+
+# Проверка пароля root через su в PTY от имени нового пользователя
+pty_check_root() {
+    local _user="$1" _pw="$2" _rc=0
+    command -v script >/dev/null 2>&1 || return 2
+    command -v runuser >/dev/null 2>&1 || return 2
+    # su/PAM сбрасывает очередь ввода до запроса пароля, поэтому подаём пароль
+    # после появления приглашения (небольшая задержка), а не сразу.
+    if command -v timeout >/dev/null 2>&1; then
+        (sleep 2; printf '%s\n' "$_pw") | timeout 15 script -qec "runuser -u $_user -- su -s /bin/sh -c true root" /dev/null >/dev/null 2>&1
+        _rc=$?
+    else
+        (sleep 2; printf '%s\n' "$_pw") | script -qec "runuser -u $_user -- su -s /bin/sh -c true root" /dev/null >/dev/null 2>&1
+        _rc=$?
+    fi
+    return $_rc
+}
+
+# Генерация текущего TOTP-кода из .google_authenticator (base32 + openssl HMAC-SHA1)
+totp_from_ga_file() {
+    local _file="$1" _step_offset="${2:-0}" _secret _secret_padded _pad _key_hex _counter _c_hex _bin _hmac _off _part _code
+    command -v base32 >/dev/null 2>&1 || return 1
+    command -v openssl >/dev/null 2>&1 || return 1
+    command -v od >/dev/null 2>&1 || return 1
+    [ -r "$_file" ] || return 1
+    _secret="$(head -n 1 "$_file" 2>/dev/null | tr -d ' =\r\n')"
+    [ -n "$_secret" ] || return 1
+    # GNU base32 -d требует padding до кратности 8
+    _pad=$(( (8 - ${#_secret} % 8) % 8 ))
+    _secret_padded="$_secret$(printf '%*s' "$_pad" '' | tr ' ' '=')"
+    _key_hex="$(printf '%s' "$_secret_padded" | base32 -d 2>/dev/null | od -An -tx1 | tr -d ' \n')"
+    [ -n "$_key_hex" ] || return 1
+    _counter=$(( $(date +%s) / 30 + _step_offset ))
+    _c_hex="$(printf '%016x' "$_counter")"
+    _bin="$(printf '%s' "$_c_hex" | sed 's/../\\x&/g')"
+    _hmac="$(printf '%b' "$_bin" | openssl dgst -sha1 -mac HMAC -macopt hexkey:"$_key_hex" -binary 2>/dev/null | od -An -tx1 | tr -d ' \n')"
+    [ "${#_hmac}" -ge 40 ] || return 1
+    _off=$(( (16#${_hmac: -1}) & 15 ))
+    _part="${_hmac:$((_off * 2)):8}"
+    _code=$(( ((16#$_part) & 2147483647) % 1000000 ))
+    printf '%06d' "$_code"
+}
+
+json_escape() {
+    printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g' | tr '\n' ' '
+}
+
+write_report() {
+    local _tmp _ok2fa=false _conf2fa=false _upd=false _sys=false _nb=false
+    [ "$ENABLE_2FA" = "y" ] && _ok2fa=true
+    [ "$TFA_OK" = 1 ] && _conf2fa=true
+    [ "$UPDATES_ENABLED" = 1 ] && _upd=true
+    [ "$SYSCTL_ENABLED" = 1 ] && _sys=true
+    [ "$ENABLE_NETBIRD" = "y" ] && _nb=true
+    _tmp="$( (umask 077; mktemp /root/.dss-report.XXXXXX) 2>/dev/null || true )"
+    [ -z "$_tmp" ] && return 0
+    cat > "$_tmp" << EOF
+{
+  "version": "$(json_escape "$SCRIPT_VERSION")",
+  "timestamp": "$(json_escape "$TS")",
+  "host": "$(json_escape "$(hostname)")",
+  "user": "$(json_escape "$NEW_USER_NAME")",
+  "ssh_port": $NEW_SSH_PORT,
+  "2fa_requested": $_ok2fa,
+  "2fa_configured": $_conf2fa,
+  "netbird": $_nb,
+  "firewall": "$(json_escape "${FIREWALL:-none}")",
+  "auto_updates": $_upd,
+  "sysctl_hardening": $_sys,
+  "auto_check_passed": $([ "$AUTO_CHECK_OK" = 1 ] && echo true || echo false),
+  "backup_dir": "$(json_escape "$BACKUP_DIR")",
+  "log_file": "$(json_escape "$LOG_FILE")"
+}
+EOF
+    chmod 600 "$_tmp" 2>/dev/null || true
+    if mv -f "$_tmp" "$REPORT_FILE" 2>/dev/null; then
+        ok report_saved "$REPORT_FILE"
+    else
+        rm -f "$_tmp"
+    fi
+}
+
+auto_verify_access() {
+    local _all_ok=1 _has_pty=0 _ssh_ok=0 _ssh_rc=0 _ssh_out="" _totp="" _can_ssh=1 _rc=0
+    local _ust _rst _setsid_prefix=()
+    AUTO_CHECK_OK=0
+    echo ""
+    printf '\n%s━━━ %s ━━━%s\n' "$C_BOLD$C_CYAN" "$(t auto_verify_title)" "$C_RESET"
+
+    _ust="$(passwd -S "$NEW_USER_NAME" 2>/dev/null | awk '{print $2}' || true)"
+    _rst="$(passwd -S root 2>/dev/null | awk '{print $2}' || true)"
+    if [ "$_ust" != "P" ] && [ "$_ust" != "PS" ]; then
+        warn auto_shadow_bad "$NEW_USER_NAME" "${_ust:-?}"
+        _all_ok=0
+    fi
+    if [ "$_rst" != "P" ] && [ "$_rst" != "PS" ]; then
+        warn auto_shadow_bad "root" "${_rst:-?}"
+        _all_ok=0
+    fi
+
+    if [ -n "$USER_PASSWORD" ]; then
+        _rc=0
+        shadow_verify_password "$NEW_USER_NAME" "$USER_PASSWORD" || _rc=$?
+        if [ "$_rc" = 0 ]; then
+            ok auto_pass_hash_ok "$NEW_USER_NAME"
+        elif [ "$_rc" = 1 ]; then
+            warn auto_pass_hash_fail "$NEW_USER_NAME"
+        fi
+    fi
+    if [ -n "$ROOT_PASSWORD" ]; then
+        _rc=0
+        shadow_verify_password root "$ROOT_PASSWORD" || _rc=$?
+        if [ "$_rc" = 0 ]; then
+            ok auto_pass_hash_ok "root"
+        elif [ "$_rc" = 1 ]; then
+            warn auto_pass_hash_fail "root"
+        fi
+    fi
+
+    if command -v script >/dev/null 2>&1 && command -v runuser >/dev/null 2>&1; then
+        _has_pty=1
+    fi
+    if [ "$_has_pty" = 1 ]; then
+        if [ -n "$USER_PASSWORD" ]; then
+            if pty_check_sudo "$NEW_USER_NAME" "$USER_PASSWORD"; then
+                ok auto_sudo_ok "$NEW_USER_NAME"
+            else
+                warn auto_sudo_fail "$NEW_USER_NAME"
+                _all_ok=0
+            fi
+        else
+            _all_ok=0
+        fi
+        if [ -n "$ROOT_PASSWORD" ]; then
+            if pty_check_root "$NEW_USER_NAME" "$ROOT_PASSWORD"; then
+                ok auto_root_ok
+            else
+                warn auto_root_fail
+                _all_ok=0
+            fi
+        else
+            _all_ok=0
+        fi
+    else
+        warn auto_pty_skip "$(t auto_pty_reason)"
+        _all_ok=0
+    fi
+
+    if ! command -v ssh >/dev/null 2>&1 || ! command -v ssh-keygen >/dev/null 2>&1; then
+        warn auto_ssh_skip "$(t auto_ssh_reason_tools)"
+        _can_ssh=0
+        _all_ok=0
+    fi
+    if [ "$_can_ssh" = 1 ] && [ "$ENABLE_2FA" = "y" ]; then
+        if [ "$TFA_OK" != 1 ]; then
+            warn auto_ssh_skip "$(t auto_ssh_reason_2fa)"
+            _can_ssh=0
+            _all_ok=0
+        else
+            # +1 шаг: код подтверждения уже мог быть использован (DISALLOW_REUSE),
+            # а окно google-authenticator задано широким (-w 17)
+            _totp="$(totp_from_ga_file "${USER_HOME}/.google_authenticator" 1 2>/dev/null || true)"
+            if [ -z "$_totp" ]; then
+                warn auto_ssh_skip "$(t auto_ssh_reason_2fa)"
+                _can_ssh=0
+                _all_ok=0
+            fi
+        fi
+    fi
+    if [ "$_can_ssh" = 1 ]; then
+        AUTO_TEST_DIR="$( (umask 077; mktemp -d /tmp/dss-test.XXXXXX) 2>/dev/null || true )"
+        if [ -n "$AUTO_TEST_DIR" ]; then
+            ssh-keygen -q -t ed25519 -N '' -f "$AUTO_TEST_DIR/id_test" >/dev/null 2>&1 || true
+            if [ -f "$AUTO_TEST_DIR/id_test" ] && [ -f "$AUTO_TEST_DIR/id_test.pub" ]; then
+                AUTO_TEST_AK_FILE="${USER_HOME}/.ssh/authorized_keys"
+                AUTO_TEST_AK_BACKUP="$AUTO_TEST_DIR/authorized_keys.bak"
+                if cp -a "$AUTO_TEST_AK_FILE" "$AUTO_TEST_AK_BACKUP" 2>/dev/null; then
+                    AUTO_TEST_ACTIVE=1
+                    if cat "$AUTO_TEST_DIR/id_test.pub" >> "$AUTO_TEST_AK_FILE" 2>/dev/null; then
+                        chown "${NEW_USER_NAME}:${USER_GROUP}" "$AUTO_TEST_AK_FILE" 2>/dev/null || true
+                        chmod 600 "$AUTO_TEST_AK_FILE" 2>/dev/null || true
+                        local _remote_cmd="echo DSS_AUTO_OK"
+                        if [ -n "$USER_PASSWORD" ]; then
+                            _remote_cmd="echo DSS_AUTO_OK; sudo -S -k -v >/dev/null 2>&1 && echo DSS_SUDO_OK"
+                        fi
+                        local _ssh_opts=(-i "$AUTO_TEST_DIR/id_test" -p "$NEW_SSH_PORT" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=10 -o PubkeyAuthentication=yes)
+                        if command -v setsid >/dev/null 2>&1; then
+                            if setsid --help 2>&1 | grep -q -- ' -w'; then
+                                _setsid_prefix=(setsid -w)
+                            else
+                                _setsid_prefix=(setsid)
+                            fi
+                        fi
+                        if [ "$ENABLE_2FA" = "y" ]; then
+                            cat > "$AUTO_TEST_DIR/askpass.sh" << EOF
+#!/bin/sh
+printf '%s\\n' '$_totp'
+EOF
+                            chmod 700 "$AUTO_TEST_DIR/askpass.sh" 2>/dev/null || true
+                            _ssh_rc=0
+                            _ssh_out="$(printf '%s\n' "$USER_PASSWORD" | env SSH_ASKPASS="$AUTO_TEST_DIR/askpass.sh" SSH_ASKPASS_REQUIRE=force DISPLAY=:0 "${_setsid_prefix[@]}" ssh "${_ssh_opts[@]}" -o PreferredAuthentications=publickey,keyboard-interactive -o KbdInteractiveAuthentication=yes "$NEW_USER_NAME@127.0.0.1" "$_remote_cmd" 2>&1)" || _ssh_rc=$?
+                        else
+                            _ssh_rc=0
+                            _ssh_out="$(printf '%s\n' "$USER_PASSWORD" | "${_setsid_prefix[@]}" ssh "${_ssh_opts[@]}" -o BatchMode=yes -o PreferredAuthentications=publickey "$NEW_USER_NAME@127.0.0.1" "$_remote_cmd" 2>&1)" || _ssh_rc=$?
+                        fi
+                        _log_line "auto-verify ssh test (rc=$_ssh_rc): $_ssh_out"
+                        if printf '%s' "$_ssh_out" | grep -q "DSS_AUTO_OK"; then
+                            _ssh_ok=1
+                            ok auto_ssh_ok "$NEW_SSH_PORT" "$NEW_USER_NAME"
+                            if [ -n "$USER_PASSWORD" ] && ! printf '%s' "$_ssh_out" | grep -q "DSS_SUDO_OK"; then
+                                warn auto_sudo_fail "$NEW_USER_NAME"
+                                _all_ok=0
+                            fi
+                        else
+                            warn auto_ssh_fail
+                            _all_ok=0
+                        fi
+                    else
+                        warn auto_test_key_add_fail
+                        _all_ok=0
+                    fi
+                    cleanup_auto_test
+                else
+                    warn auto_test_key_add_fail
+                    _all_ok=0
+                fi
+            else
+                warn auto_ssh_fail
+                _all_ok=0
+                cleanup_auto_test
+            fi
+            cleanup_auto_test
+        else
+            warn auto_ssh_fail
+            _all_ok=0
+        fi
+    fi
+
+    if [ "$_all_ok" = 1 ] && [ "$_ssh_ok" = 1 ]; then
+        AUTO_CHECK_OK=1
+        ok auto_all_ok
+    else
+        warn auto_partial
+    fi
+    return 0
+}
+
 # SSH_CONNECTION текущей сессии (работает и через sudo: ищем в окружении родителей)
 find_ssh_connection() {
     local pid="$$" ppid="" v="" i
@@ -1415,6 +2702,14 @@ if [ "$(id -u)" -ne 0 ]; then
     exit 1
 fi
 
+acquire_lock
+
+if [ "$OPT_ROLLBACK" = 1 ]; then
+    log_init
+    run_manual_rollback
+    exit 0
+fi
+
 if ! command -v useradd &>/dev/null || ! command -v groupadd &>/dev/null; then
     err err_usergroup
     exit 1
@@ -1425,7 +2720,15 @@ if ! command -v systemctl &>/dev/null; then
     exit 1
 fi
 
+if [ "$DRY_RUN" = 1 ]; then
+    banner
+    run_dry_run
+    exit 0
+fi
+
+log_init
 banner
+preflight_checks
 
 # =============================================================================
 # Шаг 1: полное обновление системы (apt update && apt upgrade -y)
@@ -1532,10 +2835,15 @@ echo ""
 # =============================================================================
 heading params_heading
 echo ""
+load_state
 
-prompt prompt_user
-ask INPUT_USER
-NEW_USER_NAME="${INPUT_USER:-userssh}"
+if [ -n "$OPT_USER" ]; then
+    NEW_USER_NAME="$OPT_USER"
+else
+    prompt prompt_user
+    ask INPUT_USER
+    NEW_USER_NAME="${INPUT_USER:-userssh}"
+fi
 NEW_USER_NAME="${NEW_USER_NAME// /}"
 if [ -z "$NEW_USER_NAME" ]; then NEW_USER_NAME="userssh"; fi
 if [ "$NEW_USER_NAME" = "root" ]; then
@@ -1548,35 +2856,86 @@ if ! [[ "$NEW_USER_NAME" =~ ^[a-zA-Z_][a-zA-Z0-9_-]{0,31}$ ]]; then
     exit 1
 fi
 
-prompt prompt_2fa
-ask INPUT_2FA
-case "${INPUT_2FA,,}" in
-    n|no) ENABLE_2FA="n" ;;
-    *)    ENABLE_2FA="y" ;;
-esac
+if [ -n "$OPT_2FA" ]; then
+    ENABLE_2FA="$OPT_2FA"
+else
+    prompt prompt_2fa
+    ask INPUT_2FA
+    case "${INPUT_2FA,,}" in
+        n|no|н|нет|not|否|不) ENABLE_2FA="n" ;;
+        *)    ENABLE_2FA="y" ;;
+    esac
+fi
 
-prompt prompt_netbird
-ask INPUT_NETBIRD
-case "${INPUT_NETBIRD,,}" in
-    y|yes) ENABLE_NETBIRD="y" ;;
-    *)     ENABLE_NETBIRD="n" ;;
-esac
+if [ -n "$OPT_NETBIRD" ]; then
+    ENABLE_NETBIRD="$OPT_NETBIRD"
+else
+    prompt prompt_netbird
+    ask INPUT_NETBIRD
+    case "${INPUT_NETBIRD,,}" in
+        y|yes|д|да|是|好) ENABLE_NETBIRD="y" ;;
+        *)     ENABLE_NETBIRD="n" ;;
+    esac
+fi
 
 NETBIRD_SETUP_KEY=""
 if [ "$ENABLE_NETBIRD" = "y" ]; then
-    prompt prompt_netbird_key
-    ask NETBIRD_SETUP_KEY
-    NETBIRD_SETUP_KEY="${NETBIRD_SETUP_KEY// /}"
+    if [ -n "$OPT_NETBIRD_KEY" ]; then
+        NETBIRD_SETUP_KEY="${OPT_NETBIRD_KEY// /}"
+    elif [ -n "$OPT_NETBIRD_KEY_FILE" ]; then
+        if [ -r "$OPT_NETBIRD_KEY_FILE" ]; then
+            NETBIRD_SETUP_KEY="$(tr -d '\r\n' < "$OPT_NETBIRD_KEY_FILE" | tr -d ' ')"
+            ok netbird_key_loaded_file "$OPT_NETBIRD_KEY_FILE"
+        else
+            err netbird_key_file_missing "$OPT_NETBIRD_KEY_FILE"
+            exit 1
+        fi
+    elif [ "$ASSUME_YES" != 1 ]; then
+        prompt prompt_netbird_key
+        ask_secret NETBIRD_SETUP_KEY
+        NETBIRD_SETUP_KEY="${NETBIRD_SETUP_KEY// /}"
+    fi
 fi
 
-PUBKEY="${1:-${PUBKEY:-}}"
+if [ -n "$OPT_AUTO_UPDATES" ]; then
+    if [ "$OPT_AUTO_UPDATES" = "y" ]; then UPDATES_ENABLED=1; else UPDATES_ENABLED=0; fi
+else
+    prompt prompt_auto_updates
+    ask INPUT_AUTO_UPDATES
+    case "${INPUT_AUTO_UPDATES,,}" in
+        y|yes|д|да|是|好) UPDATES_ENABLED=1 ;;
+        *) UPDATES_ENABLED=0 ;;
+    esac
+fi
+if [ -n "$OPT_SYSCTL" ]; then
+    if [ "$OPT_SYSCTL" = "y" ]; then SYSCTL_ENABLED=1; else SYSCTL_ENABLED=0; fi
+else
+    prompt prompt_sysctl
+    ask INPUT_SYSCTL
+    case "${INPUT_SYSCTL,,}" in
+        y|yes|д|да|是|好) SYSCTL_ENABLED=1 ;;
+        *) SYSCTL_ENABLED=0 ;;
+    esac
+fi
+
+# --keep-port: взять сохранённый порт из /etc/dss.conf
+if [ -z "$NEW_SSH_PORT" ] && [ "$OPT_KEEP_PORT" = 1 ] && [ -n "$SAVED_PORT" ]; then
+    if [[ "$SAVED_PORT" =~ ^[0-9]+$ ]] && [ "$SAVED_PORT" -ge 1024 ] && [ "$SAVED_PORT" -le 65535 ]; then
+        if ! port_listening "$SAVED_PORT" || port_owned_by_sshd "$SAVED_PORT"; then
+            NEW_SSH_PORT="$SAVED_PORT"
+                        ok port_from_state "$NEW_SSH_PORT"
+        else
+            warn port_state_busy "$SAVED_PORT"
+        fi
+    fi
+fi
 
 if [ -n "$NEW_SSH_PORT" ]; then
     if ! [[ "$NEW_SSH_PORT" =~ ^[0-9]+$ ]] || [ "$NEW_SSH_PORT" -lt 1024 ] || [ "$NEW_SSH_PORT" -gt 65535 ]; then
         err err_port_range
         exit 1
     fi
-    if port_listening "$NEW_SSH_PORT"; then
+    if port_listening "$NEW_SSH_PORT" && ! port_owned_by_sshd "$NEW_SSH_PORT"; then
         err err_port_busy "$NEW_SSH_PORT"
         exit 1
     fi
@@ -1605,7 +2964,11 @@ if [ "$ENABLE_NETBIRD" = "y" ]; then
         note netbird_ports_note
     fi
 fi
-ok root_password_will_change
+if [ "$OPT_KEEP_PASSWORDS" = 1 ]; then
+    ok passwords_kept
+else
+    ok root_password_will_change
+fi
 
 # =============================================================================
 # Шаг 2: пакеты и данные о текущей сессии (до любых изменений)
@@ -1644,23 +3007,8 @@ if [ "$ENABLE_2FA" = "y" ]; then
         exit 1
     fi
     ok ga_present
-    if ! command -v oathtool &>/dev/null; then
-        info installing_oathtool
-        pkg_install oathtool >/dev/null 2>&1 || true
-    fi
-    if command -v oathtool &>/dev/null; then
-        ok oathtool_present
-    else
-        warn oathtool_missing
-    fi
-    # Время должно быть синхронизировано, иначе коды OTP будут неверными
-    if command -v timedatectl &>/dev/null; then
-        timedatectl set-ntp true >/dev/null 2>&1 || true
-        if timedatectl show -p NTPSynchronized --value 2>/dev/null | grep -qi yes; then
-            ok ntp_synced
-        else
-            warn ntp_not_synced
-        fi
+    if ! ensure_ntp_sync; then
+        exit 1
     fi
 fi
 
@@ -1710,14 +3058,27 @@ step 4 step4
 _xtrace_was=0
 case "$-" in *x*) _xtrace_was=1; set +x ;; esac
 
-_up="$(gen_password)"
-_rp="$(gen_password)"
+_need_user_pw=1
+if [ "$OPT_KEEP_PASSWORDS" = 1 ] && id "$NEW_USER_NAME" &>/dev/null; then
+    _need_user_pw=0
+fi
+_need_root_pw=1
+if [ "$OPT_KEEP_PASSWORDS" = 1 ]; then
+    _need_root_pw=0
+fi
+
+_up=""
+_rp=""
+if [ "$_need_user_pw" = 1 ]; then _up="$(gen_password)"; fi
+if [ "$_need_root_pw" = 1 ]; then _rp="$(gen_password)"; fi
 _tries=0
-while [ "$_rp" = "$_up" ] && [ "$_tries" -lt 5 ]; do
+while [ "$_need_user_pw" = 1 ] && [ "$_need_root_pw" = 1 ] && [ "$_rp" = "$_up" ] && [ "$_tries" -lt 5 ]; do
     _rp="$(gen_password)"
     _tries=$((_tries + 1))
 done
-if [ "${#_up}" -ne 16 ] || [ "${#_rp}" -ne 16 ] || [ "$_rp" = "$_up" ]; then
+if { [ "$_need_user_pw" = 1 ] && [ "${#_up}" -ne 16 ]; } \
+    || { [ "$_need_root_pw" = 1 ] && [ "${#_rp}" -ne 16 ]; } \
+    || { [ "$_need_user_pw" = 1 ] && [ "$_need_root_pw" = 1 ] && [ "$_rp" = "$_up" ]; }; then
     err err_passwords_gen
     exit 1
 fi
@@ -1725,31 +3086,43 @@ fi
 if id "$NEW_USER_NAME" &>/dev/null; then
     info user_exists_updating "$NEW_USER_NAME"
     usermod -aG sshusers,sudousers "$NEW_USER_NAME"
-    echo "${NEW_USER_NAME}:${_up}" | chpasswd
-    USER_PASSWORD="$_up"
-    ok user_groups_updated
+    if [ "$_need_user_pw" = 1 ]; then
+        echo "${NEW_USER_NAME}:${_up}" | chpasswd
+        USER_PASSWORD="$_up"
+        ok user_groups_updated
+    else
+        ok user_password_kept
+    fi
 else
     info creating_user "$NEW_USER_NAME"
+    if [ "$OPT_KEEP_PASSWORDS" = 1 ]; then
+        note user_new_needs_password "$NEW_USER_NAME"
+    fi
     useradd -m -s /bin/bash -g sshusers -G sshusers,sudousers "$NEW_USER_NAME"
     echo "${NEW_USER_NAME}:${_up}" | chpasswd
     USER_PASSWORD="$_up"
     ok user_created
 fi
 
-info changing_root_password
-cp -a /etc/shadow "$BACKUP_DIR/shadow.orig"
-chmod 600 "$BACKUP_DIR/shadow.orig"
-echo "root:${_rp}" | chpasswd
-ROOT_PASSWORD="$_rp"
-passwd -u root >/dev/null 2>&1 || true
-_rs="$(passwd -S root 2>/dev/null | awk '{print $2}' || true)"
-case "$_rs" in
-    P|PS) ok root_password_changed ;;
-    *)    warn root_password_status_warn "${_rs:-$(t unknown)}" ;;
-esac
-unset _up _rp
+if [ "$_need_root_pw" = 1 ]; then
+    info changing_root_password
+    cp -a /etc/shadow "$BACKUP_DIR/shadow.orig"
+    chmod 600 "$BACKUP_DIR/shadow.orig"
+    echo "root:${_rp}" | chpasswd
+    ROOT_PASSWORD="$_rp"
+    passwd -u root >/dev/null 2>&1 || true
+    _rs="$(passwd -S root 2>/dev/null | awk '{print $2}' || true)"
+    case "$_rs" in
+        P|PS) ok root_password_changed ;;
+        *)    warn root_password_status_warn "${_rs:-$(t unknown)}" ;;
+    esac
+    unset _rp
+    note shadow_backed_up "$BACKUP_DIR/shadow.orig"
+else
+    ok root_password_kept
+fi
+unset _up
 if [ "$_xtrace_was" = 1 ]; then set -x; fi
-note shadow_backed_up "$BACKUP_DIR/shadow.orig"
 
 # =============================================================================
 # Шаг 5: sudo
@@ -1786,54 +3159,82 @@ fi
 # Шаг 6: SSH-ключ
 # =============================================================================
 step 6 step6
-if [ -z "$PUBKEY" ]; then
-    info prompt_pubkey
+KEYS_TO_ADD=()
+if [ "${#PUBKEY_LIST[@]}" -gt 0 ]; then
+    for _key in "${PUBKEY_LIST[@]}"; do
+        _key="${_key//$'\r'/}"
+        [ -n "$_key" ] && KEYS_TO_ADD+=("$_key")
+    done
+elif [ -n "${PUBKEY:-}" ]; then
+    _key="${PUBKEY//$'\r'/}"
+    [ -n "$_key" ] && KEYS_TO_ADD+=("$_key")
+else
+    prompt prompt_pubkey
     ask PUBKEY
+    _key="${PUBKEY//$'\r'/}"
+    [ -n "$_key" ] && KEYS_TO_ADD+=("$_key")
 fi
-PUBKEY="${PUBKEY//$'\r'/}"
-if [ -z "$PUBKEY" ]; then
+if [ "${#KEYS_TO_ADD[@]}" -eq 0 ]; then
     err pubkey_empty
     exit 1
 fi
-case "$PUBKEY" in
-    *$'\n'*)
-        err pubkey_multiline
+
+_validated=0
+for _key in "${KEYS_TO_ADD[@]}"; do
+    case "$_key" in
+        *$'\n'*)
+            err pubkey_multiline
+            exit 1
+            ;;
+    esac
+    if printf '%s' "$_key" | grep -q "PRIVATE KEY"; then
+        err pubkey_private
         exit 1
-        ;;
-esac
-if printf '%s' "$PUBKEY" | grep -q "PRIVATE KEY"; then
-    err pubkey_private
-    exit 1
-fi
-case "${PUBKEY%% *}" in
-    ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp256|ecdsa-sha2-nistp384|ecdsa-sha2-nistp521|sk-ssh-ed25519@openssh.com|sk-ecdsa-sha2-nistp256@openssh.com|ssh-dss)
-        ;;
-    *)
-        err pubkey_unknown_type "${PUBKEY%% *}"
-        note pubkey_expected_format
+    fi
+    _ktype="${_key%% *}"
+    case "$_ktype" in
+        ssh-ed25519|ecdsa-sha2-nistp256|ecdsa-sha2-nistp384|ecdsa-sha2-nistp521|sk-ssh-ed25519@openssh.com|sk-ecdsa-sha2-nistp256@openssh.com)
+            ;;
+        ssh-rsa)
+            warn pubkey_weak_rsa
+            ;;
+        ssh-dss)
+            err pubkey_dss_rejected
+            exit 1
+            ;;
+        *)
+            err pubkey_unknown_type "$_ktype"
+            note pubkey_expected_format
+            exit 1
+            ;;
+    esac
+    _kt="$(mktemp)"
+    printf '%s\n' "$_key" > "$_kt"
+    if ! ssh-keygen -l -f "$_kt" >/dev/null 2>&1; then
+        rm -f "$_kt"
+        err pubkey_invalid
         exit 1
-        ;;
-esac
-_kt="$(mktemp)"
-printf '%s\n' "$PUBKEY" > "$_kt"
-if ! ssh-keygen -l -f "$_kt" >/dev/null 2>&1; then
+    fi
+    ok pubkey_valid "$(ssh-keygen -l -f "$_kt" 2>/dev/null)"
     rm -f "$_kt"
-    err pubkey_invalid
-    exit 1
+    _validated=$((_validated + 1))
+done
+if [ "$_validated" -gt 1 ]; then
+    ok pubkey_multiple_ok "$_validated"
 fi
-ok pubkey_valid "$(ssh-keygen -l -f "$_kt" 2>/dev/null)"
-rm -f "$_kt"
 
 USER_HOME="$(getent passwd "$NEW_USER_NAME" | cut -d: -f6)"
 USER_GROUP="$(id -gn "$NEW_USER_NAME" 2>/dev/null || echo sshusers)"
 mkdir -p "${USER_HOME}/.ssh"
 touch "${USER_HOME}/.ssh/authorized_keys"
-if grep -qxF "$PUBKEY" "${USER_HOME}/.ssh/authorized_keys"; then
-    ok pubkey_already_present
-else
-    printf '%s\n' "$PUBKEY" >> "${USER_HOME}/.ssh/authorized_keys"
-    ok pubkey_written "${USER_HOME}/.ssh/authorized_keys"
-fi
+for _key in "${KEYS_TO_ADD[@]}"; do
+    if grep -qxF "$_key" "${USER_HOME}/.ssh/authorized_keys"; then
+        ok pubkey_already_present
+    else
+        printf '%s\n' "$_key" >> "${USER_HOME}/.ssh/authorized_keys"
+        ok pubkey_written "${USER_HOME}/.ssh/authorized_keys"
+    fi
+done
 chmod 700 "${USER_HOME}/.ssh"
 chmod 600 "${USER_HOME}/.ssh/authorized_keys"
 chown -R "${NEW_USER_NAME}:${USER_GROUP}" "${USER_HOME}/.ssh"
@@ -1854,13 +3255,35 @@ if ! "$SSHD_BIN" -T 2>/dev/null | grep -qi '^kbdinteractiveauthentication '; the
     SSHD_KBD_LC="challengeresponseauthentication"
 fi
 
+# Дополнительные алгоритмы ключей/подписей (с проверкой поддержки sshd)
+SSHD_HKA_KEY=""
+if "$SSHD_BIN" -T 2>/dev/null | grep -qi '^hostkeyalgorithms '; then
+    SSHD_HKA_KEY="HostKeyAlgorithms"
+fi
+SSHD_PKA_KEY=""
+if "$SSHD_BIN" -T 2>/dev/null | grep -qi '^pubkeyacceptedalgorithms '; then
+    SSHD_PKA_KEY="PubkeyAcceptedAlgorithms"
+elif "$SSHD_BIN" -T 2>/dev/null | grep -qi '^pubkeyacceptedkeytypes '; then
+    SSHD_PKA_KEY="PubkeyAcceptedKeyTypes"
+fi
+SSHD_CASIG_KEY=""
+if "$SSHD_BIN" -T 2>/dev/null | grep -qi '^casignaturealgorithms '; then
+    SSHD_CASIG_KEY="CASignatureAlgorithms"
+fi
+
 KEX_WANT="mlkem768x25519-sha256,sntrup761x25519-sha512@openssh.com,curve25519-sha256,curve25519-sha256@libssh.org,ecdh-sha2-nistp521,ecdh-sha2-nistp384,ecdh-sha2-nistp256,diffie-hellman-group-exchange-sha256"
 KEX_FALLBACK="curve25519-sha256@libssh.org,ecdh-sha2-nistp521,ecdh-sha2-nistp384,ecdh-sha2-nistp256,diffie-hellman-group-exchange-sha256"
 CIPHERS_WANT="chacha20-poly1305@openssh.com,aes256-gcm@openssh.com,aes128-gcm@openssh.com,aes256-ctr,aes192-ctr,aes128-ctr"
 MACS_WANT="hmac-sha2-512-etm@openssh.com,hmac-sha2-256-etm@openssh.com,hmac-sha2-512,hmac-sha2-256"
+HOSTKEY_ALGOS_WANT="ssh-ed25519,ssh-ed25519-cert-v01@openssh.com,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521,sk-ssh-ed25519@openssh.com,sk-ecdsa-sha2-nistp256@openssh.com,rsa-sha2-512,rsa-sha2-256"
+PUBKEY_ALGOS_WANT="ssh-ed25519,ssh-ed25519-cert-v01@openssh.com,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521,sk-ssh-ed25519@openssh.com,sk-ecdsa-sha2-nistp256@openssh.com,rsa-sha2-512,rsa-sha2-256"
+CASIG_ALGOS_WANT="ssh-ed25519,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521,sk-ssh-ed25519@openssh.com,sk-ecdsa-sha2-nistp256@openssh.com,rsa-sha2-512,rsa-sha2-256"
 KEX="$(filter_algos kex "$KEX_WANT" "$KEX_FALLBACK")"
 CIPHERS="$(filter_algos cipher "$CIPHERS_WANT" "$CIPHERS_WANT")"
 MACS="$(filter_algos mac "$MACS_WANT" "$MACS_WANT")"
+HOSTKEY_ALGOS="$(filter_algos HostKeyAlgorithms "$HOSTKEY_ALGOS_WANT" "ssh-ed25519,rsa-sha2-512,rsa-sha2-256")"
+PUBKEY_ALGOS="$(filter_algos key-sig "$PUBKEY_ALGOS_WANT" "ssh-ed25519,rsa-sha2-512,rsa-sha2-256")"
+CASIG_ALGOS="$(filter_algos sig "$CASIG_ALGOS_WANT" "ssh-ed25519")"
 
 HOSTKEY_LINES=""
 for _k in /etc/ssh/ssh_host_ed25519_key /etc/ssh/ssh_host_rsa_key; do
@@ -1887,6 +3310,9 @@ _block="$(mktemp)"
     echo "KexAlgorithms $KEX"
     echo "Ciphers $CIPHERS"
     echo "MACs $MACS"
+    if [ -n "$SSHD_HKA_KEY" ]; then echo "$SSHD_HKA_KEY $HOSTKEY_ALGOS"; fi
+    if [ -n "$SSHD_PKA_KEY" ]; then echo "$SSHD_PKA_KEY $PUBKEY_ALGOS"; fi
+    if [ -n "$SSHD_CASIG_KEY" ]; then echo "$SSHD_CASIG_KEY $CASIG_ALGOS"; fi
     echo "LogLevel VERBOSE"
     echo "X11Forwarding no"
     echo "AllowTcpForwarding no"
@@ -1966,6 +3392,14 @@ for _pair in "${_pairs[@]}"; do
         exit 1
     fi
 done
+for _algo_key in "$SSHD_HKA_KEY" "$SSHD_PKA_KEY" "$SSHD_CASIG_KEY"; do
+    [ -n "$_algo_key" ] || continue
+    _algo_lc="$(printf '%s' "$_algo_key" | tr 'A-Z' 'a-z')"
+    if ! printf '%s\n' "$_eff" | grep -qi "^${_algo_lc} .*ssh-ed25519"; then
+        err sshd_effective_mismatch "$_algo_key"
+        exit 1
+    fi
+done
 ok sshd_effective_ok "$NEW_SSH_PORT"
 if [ "$ENABLE_2FA" = "y" ]; then ok sshd_effective_2fa_ok; fi
 
@@ -2019,7 +3453,10 @@ if command -v getenforce &>/dev/null; then
         fi
         _se_ok=0
         if command -v semanage &>/dev/null; then
-            if semanage port -a -t ssh_port_t -p tcp "$NEW_SSH_PORT" 2>/dev/null || semanage port -m -t ssh_port_t -p tcp "$NEW_SSH_PORT" 2>/dev/null; then
+            if semanage port -a -t ssh_port_t -p tcp "$NEW_SSH_PORT" 2>/dev/null; then
+                _se_ok=1
+                SELINUX_PORT_ADDED=1
+            elif semanage port -m -t ssh_port_t -p tcp "$NEW_SSH_PORT" 2>/dev/null; then
                 _se_ok=1
             fi
         fi
@@ -2087,68 +3524,90 @@ SSH_APPLIED_OK=1
 # Шаг 10: фаервол
 # =============================================================================
 step 10 step10
-if systemctl is-active --quiet firewalld 2>/dev/null; then
-    FIREWALL="firewalld"
-    info firewalld_active
-    firewall-cmd --permanent --add-port="$NEW_SSH_PORT/tcp"
-    if [ "$ENABLE_NETBIRD" = "y" ]; then
-        for _r in "${NETBIRD_PORTS[@]}"; do
-            _nb_port="${_r%%:*}"
-            _nb_cmt="${_r#*:}"
-            firewall-cmd --permanent --add-port="$_nb_port" >/dev/null
-            ok firewalld_opened "$_nb_port" "$_nb_cmt"
-        done
+if [ "$PRE_UFW_ACTIVE" = 1 ] || [ "$PRE_FIREWALLD_ACTIVE" = 1 ] || [ "$PRE_HAS_LISTENERS" = 1 ] || [ "$DOCKER_PRESENT" = 1 ]; then
+    if ! confirm_default fw_confirm_existing y; then
+        FW_SKIPPED=1
+        warn fw_skipped_by_user "$NEW_SSH_PORT"
     fi
-    firewall-cmd --reload
-    ok firewalld_ssh_opened "$NEW_SSH_PORT"
-else
-    if ! command -v ufw &>/dev/null; then
-        info installing_ufw
-        if ! command -v apt-get &>/dev/null; then ensure_epel; fi
-        pkg_install ufw || true
-    fi
-    if command -v ufw &>/dev/null; then
-        FIREWALL="ufw"
-        ufw default deny incoming
-        ufw default allow outgoing
-        ufw logging on
-        ufw logging high
-        ufw allow "$NEW_SSH_PORT/tcp" comment "SSH"
+fi
+if [ "$FW_SKIPPED" != 1 ]; then
+    if systemctl is-active --quiet firewalld 2>/dev/null; then
+        FIREWALL="firewalld"
+        info firewalld_active
+        firewall-cmd --list-all > "$BACKUP_DIR/firewalld-before.txt" 2>/dev/null || true
+        if ! firewall-cmd --permanent --query-port="$NEW_SSH_PORT/tcp" >/dev/null 2>&1; then
+            firewall-cmd --permanent --add-port="$NEW_SSH_PORT/tcp" >/dev/null
+            FW_ADDED_FW_PORTS="${FW_ADDED_FW_PORTS:+$FW_ADDED_FW_PORTS }${NEW_SSH_PORT}/tcp"
+        fi
         if [ "$ENABLE_NETBIRD" = "y" ]; then
-            info ufw_opening_netbird
             for _r in "${NETBIRD_PORTS[@]}"; do
                 _nb_port="${_r%%:*}"
                 _nb_cmt="${_r#*:}"
-                ufw allow "$_nb_port" comment "$_nb_cmt"
-            done
-        fi
-        if ufw status 2>/dev/null | grep -q "Status: active"; then
-            ok ufw_already_active
-        else
-            ufw --force enable
-            ok ufw_enabled
-        fi
-        if ufw status 2>/dev/null | grep -qE "^${NEW_SSH_PORT}/tcp[[:space:]]+ALLOW"; then
-            ok ufw_ssh_rule_ok "$NEW_SSH_PORT"
-        else
-            warn ufw_ssh_rule_missing "$NEW_SSH_PORT"
-            ufw --force disable || true
-            FIREWALL=""
-        fi
-        if [ "$FIREWALL" = "ufw" ] && [ "$ENABLE_NETBIRD" = "y" ]; then
-            for _r in "${NETBIRD_PORTS[@]}"; do
-                _nb_port="${_r%%:*}"
-                _nb_cmt="${_r#*:}"
-                if ufw status 2>/dev/null | grep -qE "^${_nb_port//\//\\/}[[:space:]]+ALLOW"; then
-                    ok ufw_rule_ok "$_nb_port" "$_nb_cmt"
-                else
-                    warn ufw_rule_missing "$_nb_port" "$_nb_cmt"
+                if ! firewall-cmd --permanent --query-port="$_nb_port" >/dev/null 2>&1; then
+                    firewall-cmd --permanent --add-port="$_nb_port" >/dev/null
+                    FW_ADDED_FW_PORTS="${FW_ADDED_FW_PORTS:+$FW_ADDED_FW_PORTS }$_nb_port"
                 fi
+                ok firewalld_opened "$_nb_port" "$_nb_cmt"
             done
         fi
+        firewall-cmd --reload >/dev/null
+        ok firewalld_ssh_opened "$NEW_SSH_PORT"
     else
-        warn ufw_install_failed "$NEW_SSH_PORT"
-        if [ "$ENABLE_NETBIRD" = "y" ]; then warn also_open_netbird "$NETBIRD_PORTS_LIST"; fi
+        if ! command -v ufw &>/dev/null; then
+            info installing_ufw
+            if ! command -v apt-get &>/dev/null; then ensure_epel; fi
+            pkg_install ufw || true
+        fi
+        if command -v ufw &>/dev/null; then
+            FIREWALL="ufw"
+            ufw status verbose > "$BACKUP_DIR/ufw-before.txt" 2>/dev/null || true
+            ufw default deny incoming >/dev/null 2>&1 || true
+            ufw default allow outgoing >/dev/null 2>&1 || true
+            ufw logging on >/dev/null 2>&1 || true
+            ufw logging high >/dev/null 2>&1 || true
+            if ! ufw status 2>/dev/null | grep -qE "^${NEW_SSH_PORT}/tcp[[:space:]]+ALLOW"; then
+                ufw allow "$NEW_SSH_PORT/tcp" comment "SSH" >/dev/null
+                FW_ADDED_UFW_RULES="${FW_ADDED_UFW_RULES:+$FW_ADDED_UFW_RULES }${NEW_SSH_PORT}/tcp"
+            fi
+            if [ "$ENABLE_NETBIRD" = "y" ]; then
+                info ufw_opening_netbird
+                for _r in "${NETBIRD_PORTS[@]}"; do
+                    _nb_port="${_r%%:*}"
+                    _nb_cmt="${_r#*:}"
+                    if ! ufw status 2>/dev/null | grep -qE "^${_nb_port//\//\\/}[[:space:]]+ALLOW"; then
+                        ufw allow "$_nb_port" comment "$_nb_cmt" >/dev/null
+                        FW_ADDED_UFW_RULES="${FW_ADDED_UFW_RULES:+$FW_ADDED_UFW_RULES }$_nb_port"
+                    fi
+                done
+            fi
+            if ufw status 2>/dev/null | grep -q "Status: active"; then
+                ok ufw_already_active
+            else
+                ufw --force enable >/dev/null
+                ok ufw_enabled
+            fi
+            if ufw status 2>/dev/null | grep -qE "^${NEW_SSH_PORT}/tcp[[:space:]]+ALLOW"; then
+                ok ufw_ssh_rule_ok "$NEW_SSH_PORT"
+            else
+                warn ufw_ssh_rule_missing "$NEW_SSH_PORT"
+                ufw --force disable >/dev/null 2>&1 || true
+                FIREWALL=""
+            fi
+            if [ "$FIREWALL" = "ufw" ] && [ "$ENABLE_NETBIRD" = "y" ]; then
+                for _r in "${NETBIRD_PORTS[@]}"; do
+                    _nb_port="${_r%%:*}"
+                    _nb_cmt="${_r#*:}"
+                    if ufw status 2>/dev/null | grep -qE "^${_nb_port//\//\\/}[[:space:]]+ALLOW"; then
+                        ok ufw_rule_ok "$_nb_port" "$_nb_cmt"
+                    else
+                        warn ufw_rule_missing "$_nb_port" "$_nb_cmt"
+                    fi
+                done
+            fi
+        else
+            warn ufw_install_failed "$NEW_SSH_PORT"
+            if [ "$ENABLE_NETBIRD" = "y" ]; then warn also_open_netbird "$NETBIRD_PORTS_LIST"; fi
+        fi
     fi
 fi
 
@@ -2163,16 +3622,27 @@ if ! command -v fail2ban-client &>/dev/null; then
 fi
 
 if command -v fail2ban-client &>/dev/null; then
-    if [ "$FIREWALL" = "ufw" ]; then
+    if [ "$FIREWALL" = "firewalld" ]; then
+        F2B_BANACTION="firewallcmd-allports"
+    elif [ "$FIREWALL" = "ufw" ]; then
         command -v ipset &>/dev/null || pkg_install ipset >/dev/null 2>&1 || true
         if command -v ipset &>/dev/null; then
             F2B_BANACTION="iptables-ipset-proto6-allports"
+        elif command -v iptables &>/dev/null; then
+            warn ipset_fallback
+            F2B_BANACTION="iptables-allports"
+        elif command -v nft &>/dev/null && [ -f /etc/fail2ban/action.d/nftables-allports.conf ]; then
+            ok f2b_nft_fallback
+            F2B_BANACTION="nftables-allports"
         else
             warn ipset_fallback
             F2B_BANACTION="iptables-allports"
         fi
-    elif [ "$FIREWALL" = "firewalld" ]; then
-        F2B_BANACTION="firewallcmd-allports"
+    elif command -v iptables &>/dev/null; then
+        F2B_BANACTION="iptables-allports"
+    elif command -v nft &>/dev/null && [ -f /etc/fail2ban/action.d/nftables-allports.conf ]; then
+        ok f2b_nft_fallback
+        F2B_BANACTION="nftables-allports"
     else
         F2B_BANACTION="iptables-allports"
     fi
@@ -2190,9 +3660,16 @@ if command -v fail2ban-client &>/dev/null; then
 journalmatch = _COMM=sshd + _COMM=sshd-session"
         ALLPORTS_SRC="backend = systemd
 journalmatch = _TRANSPORT=kernel"
+        RECIDIVE_SRC="backend = systemd
+journalmatch = _SYSTEMD_UNIT=fail2ban.service"
     else
         SSHD_SRC="logpath = %(sshd_log)s"
         ALLPORTS_SRC="logpath = /var/log/ufw.log"
+        RECIDIVE_SRC="logpath = /var/log/fail2ban.log"
+        if [ ! -f /var/log/fail2ban.log ]; then
+            touch /var/log/fail2ban.log 2>/dev/null || true
+            chmod 640 /var/log/fail2ban.log 2>/dev/null || true
+        fi
         if [ "$FIREWALL" = "ufw" ] && [ ! -f /var/log/ufw.log ]; then
             touch /var/log/ufw.log
             if id syslog &>/dev/null; then chown syslog:adm /var/log/ufw.log; fi
@@ -2213,8 +3690,11 @@ FILTEREOF
     else
         warn client_ip_unknown
     fi
-    prompt prompt_ignoreip
-    ask INPUT_IGNOREIP
+    INPUT_IGNOREIP=""
+    if [ "$ASSUME_YES" != 1 ]; then
+        prompt prompt_ignoreip
+        ask INPUT_IGNOREIP
+    fi
     INPUT_IGNOREIP="${INPUT_IGNOREIP//,/ }"
     INPUT_IGNOREIP="$(printf '%s' "$INPUT_IGNOREIP" | tr -cd '0-9A-Fa-f.:/ ' || true)"
     read -ra _ign_arr <<< "$INPUT_IGNOREIP"
@@ -2222,15 +3702,16 @@ FILTEREOF
     IGNOREIP="$IGNOREIP_BASE${INPUT_IGNOREIP:+ $INPUT_IGNOREIP}"
     ok ignoreip_set "$IGNOREIP"
 
-    F2B_HAD_JAIL=0
-    if [ -f /etc/fail2ban/jail.local ]; then
-        cp -a /etc/fail2ban/jail.local "$BACKUP_DIR/jail.local.orig"
-        F2B_HAD_JAIL=1
+    mkdir -p /etc/fail2ban/jail.d
+    F2B_JAIL_BACKED_UP=0
+    if [ -f "$F2B_JAIL_FILE" ]; then
+        backup_file "$F2B_JAIL_FILE"
+        F2B_JAIL_BACKED_UP=1
     fi
     ALLPORTS_ENABLED="false"
     if [ "$FIREWALL" = "ufw" ]; then ALLPORTS_ENABLED="true"; fi
 
-    cat > /etc/fail2ban/jail.local << EOF
+    cat > "$F2B_JAIL_FILE" << EOF
 [DEFAULT]
 bantime = 24h
 findtime = 10m
@@ -2253,10 +3734,20 @@ filter = allports
 $ALLPORTS_SRC
 maxretry = 5
 bantime = 24h
+
+[recidive]
+enabled = true
+filter = recidive
+$RECIDIVE_SRC
+bantime = 1w
+findtime = 1d
+maxretry = 3
 EOF
 
     if fail2ban-client -t >/dev/null 2>&1; then
         ok f2b_valid
+        F2B_JAIL_CREATED=1
+        ok f2b_jail_written "$F2B_JAIL_FILE"
         systemctl enable fail2ban >/dev/null 2>&1 || true
         systemctl restart fail2ban >/dev/null 2>&1 || true
         sleep 2
@@ -2268,11 +3759,11 @@ EOF
     else
         err f2b_errors
         fail2ban-client -t 2>&1 | tail -n 10 || true
-        if [ "$F2B_HAD_JAIL" = 1 ]; then
-            cp -a "$BACKUP_DIR/jail.local.orig" /etc/fail2ban/jail.local
+        if [ "$F2B_JAIL_BACKED_UP" = 1 ]; then
+            cp -a "$BACKUP_DIR$F2B_JAIL_FILE" "$F2B_JAIL_FILE"
             warn f2b_restored_old
         else
-            rm -f /etc/fail2ban/jail.local
+            rm -f "$F2B_JAIL_FILE"
             warn f2b_removed_invalid
         fi
     fi
@@ -2297,33 +3788,38 @@ if [ "$ENABLE_2FA" = "y" ]; then
         info try_2fa "$_try"
         note try_2fa_save
         echo ""
-        if ! sudo -H -u "$NEW_USER_NAME" google-authenticator -t -d -f -r 3 -R 30 -w 17 -s "$GA_FILE"; then
+        _ga_log="$(mktemp)"
+        chmod 600 "$_ga_log" 2>/dev/null || true
+        # Вариант 2: один ввод кода — в самом google-authenticator (подтверждение).
+        # Вывод дублируем в файл, чтобы проверить маркер Code confirmed.
+        sudo -H -u "$NEW_USER_NAME" google-authenticator -t -d -f -r 3 -R 30 -w 17 -s "$GA_FILE" 2>&1 | tee "$_ga_log"
+        _ga_rc=${PIPESTATUS[0]}
+        if [ "$_ga_rc" -ne 0 ]; then
             err ga_error
+            rm -f "$_ga_log"
             continue
         fi
         if [ ! -s "$GA_FILE" ]; then
             err ga_file_missing "$GA_FILE"
+            rm -f "$_ga_log"
             continue
         fi
-        if ! command -v oathtool &>/dev/null; then
-            warn oathtool_missing_tfa
-            TFA_OK=1
-            break
+        if grep -q "Code confirmation skipped" "$_ga_log"; then
+            warn ga_confirm_skipped
+            rm -f "$_ga_log"
+            continue
         fi
-        _secret="$(head -n 1 "$GA_FILE")"
-        echo ""
-        prompt prompt_otp
-        ask _otp
-        _otp="${_otp//[^0-9]/}"
-        if [ -n "$_otp" ] && oathtool --totp -b -w 4 "$_secret" "$_otp" >/dev/null 2>&1; then
-            ok otp_ok
-            TFA_OK=1
-            break
+        if ! grep -q "Code confirmed" "$_ga_log"; then
+            warn ga_not_confirmed
+            rm -f "$_ga_log"
+            continue
         fi
-        warn otp_wrong
-        note otp_wrong_hint
+        ok otp_ok
+        TFA_OK=1
+        rm -f "$_ga_log"
+        break
     done
-    unset _secret _otp
+    unset _ga_log
     if [ "$_ga_xtrace" = 1 ]; then set -x; fi
 
     if [ "$TFA_OK" = 1 ]; then
@@ -2362,7 +3858,9 @@ if [ "$ENABLE_NETBIRD" = "y" ]; then
         _nb_log="$(mktemp)"
         _nb_installer="$(mktemp)"
         if curl -fsSL https://pkgs.netbird.io/install.sh -o "$_nb_installer"; then
-            if SKIP_UI_APP=true sh "$_nb_installer" >"$_nb_log" 2>&1; then
+            if ! sh -n "$_nb_installer" >/dev/null 2>&1; then
+                warn netbird_installer_bad
+            elif SKIP_UI_APP=true sh "$_nb_installer" >"$_nb_log" 2>&1; then
                 ok netbird_installed
             else
                 warn netbird_installer_error
@@ -2380,6 +3878,21 @@ if [ "$ENABLE_NETBIRD" = "y" ]; then
         if ! systemctl cat netbird.service >/dev/null 2>&1; then
             netbird service install >/dev/null 2>&1 || true
         fi
+        if systemctl cat netbird.service >/dev/null 2>&1; then
+            mkdir -p /etc/systemd/system/netbird.service.d
+            cat > /etc/systemd/system/netbird.service.d/10-dss-hardening.conf << 'NBDROPIN'
+[Service]
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+NBDROPIN
+            systemctl daemon-reload >/dev/null 2>&1 || true
+            ok netbird_systemd_hardened
+        fi
         systemctl enable --now netbird >/dev/null 2>&1 || netbird service start >/dev/null 2>&1 || true
         if systemctl is-active --quiet netbird; then
             ok netbird_service_running
@@ -2387,11 +3900,32 @@ if [ "$ENABLE_NETBIRD" = "y" ]; then
             warn netbird_service_not_running
         fi
         if [ -n "$NETBIRD_SETUP_KEY" ]; then
-            if netbird up --setup-key "$NETBIRD_SETUP_KEY"; then
+            _nb_connected=0
+            if netbird up --help 2>&1 | grep -q -- '--setup-key-file'; then
+                _nb_key_file="$( (umask 077; mktemp /root/.dss-nb-key.XXXXXX) 2>/dev/null || true )"
+                if [ -n "$_nb_key_file" ]; then
+                    printf '%s\n' "$NETBIRD_SETUP_KEY" > "$_nb_key_file"
+                    chmod 600 "$_nb_key_file" 2>/dev/null || true
+                    if netbird up --setup-key-file "$_nb_key_file"; then
+                        _nb_connected=1
+                    fi
+                    rm -f "$_nb_key_file"
+                fi
+            fi
+            if [ "$_nb_connected" != 1 ]; then
+                if [ -n "${_nb_key_file:-}" ] && [ -f "$_nb_key_file" ]; then
+                    rm -f "$_nb_key_file"
+                fi
+                if netbird up --setup-key "$NETBIRD_SETUP_KEY"; then
+                    _nb_connected=1
+                fi
+            fi
+            if [ "$_nb_connected" = 1 ]; then
                 ok netbird_connected
             else
                 warn netbird_up_failed
             fi
+            unset _nb_key_file
         else
             info netbird_no_key
         fi
@@ -2399,17 +3933,128 @@ if [ "$ENABLE_NETBIRD" = "y" ]; then
 fi
 
 # =============================================================================
+# Шаг 14: автообновления безопасности (опционально)
+# =============================================================================
+step 14 step14
+if [ "$UPDATES_ENABLED" != 1 ]; then
+    info au_disabled
+else
+    if command -v apt-get &>/dev/null; then
+        if ! dpkg -s unattended-upgrades >/dev/null 2>&1; then
+            info au_installing
+            pkg_install unattended-upgrades >/dev/null 2>&1 || true
+        fi
+        if dpkg -s unattended-upgrades >/dev/null 2>&1; then
+            _au_file="/etc/apt/apt.conf.d/20auto-upgrades"
+            if [ -f "$_au_file" ]; then
+                backup_file "$_au_file"
+            else
+                AUTO_UPDATES_FILES_CREATED="${AUTO_UPDATES_FILES_CREATED:+$AUTO_UPDATES_FILES_CREATED }$_au_file"
+            fi
+            cat > "$_au_file" << 'AUEOF'
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Download-Upgradeable-Packages "1";
+APT::Periodic::AutocleanInterval "7";
+APT::Periodic::Unattended-Upgrade "1";
+AUEOF
+            systemctl enable --now unattended-upgrades >/dev/null 2>&1 || true
+            ok au_configured_deb
+        else
+            warn au_failed
+        fi
+    elif command -v dnf &>/dev/null; then
+        if ! rpm -q dnf-automatic >/dev/null 2>&1; then
+            pkg_install dnf-automatic >/dev/null 2>&1 || true
+        fi
+        if rpm -q dnf-automatic >/dev/null 2>&1; then
+            _au_file="/etc/dnf/automatic.conf"
+            if [ -f "$_au_file" ]; then
+                backup_file "$_au_file"
+                sed -i -E 's/^#?[[:space:]]*apply_updates[[:space:]]*=.*/apply_updates = yes/; s/^#?[[:space:]]*download_updates[[:space:]]*=.*/download_updates = yes/; s/^#?[[:space:]]*upgrade_type[[:space:]]*=.*/upgrade_type = security/' "$_au_file"
+            else
+                AUTO_UPDATES_FILES_CREATED="${AUTO_UPDATES_FILES_CREATED:+$AUTO_UPDATES_FILES_CREATED }$_au_file"
+                cat > "$_au_file" << 'AUEOF'
+[commands]
+upgrade_type = security
+download_updates = yes
+apply_updates = yes
+AUEOF
+            fi
+            systemctl enable --now dnf-automatic.timer >/dev/null 2>&1 || true
+            ok au_configured_rpm
+        else
+            warn au_failed
+        fi
+    else
+        warn au_unsupported
+    fi
+fi
+
+# =============================================================================
+# Шаг 15: sysctl-харденинг (опционально)
+# =============================================================================
+step 15 step15
+if [ "$SYSCTL_ENABLED" != 1 ]; then
+    info sysctl_disabled
+else
+    _virt=""
+    if command -v systemd-detect-virt >/dev/null 2>&1; then
+        _virt="$(systemd-detect-virt --container 2>/dev/null || true)"
+    fi
+    if [ -n "$_virt" ] && [ "$_virt" != "none" ]; then
+        warn sysctl_container_skip
+    else
+        info sysctl_applying
+        if [ -f "$SYSCTL_FILE" ]; then
+            backup_file "$SYSCTL_FILE"
+        else
+            SYSCTL_CREATED=1
+        fi
+        cat > "$SYSCTL_FILE" << 'SYSEOF'
+# DSS sysctl hardening
+net.ipv4.conf.all.rp_filter = 1
+net.ipv4.conf.default.rp_filter = 1
+net.ipv4.tcp_syncookies = 1
+net.ipv4.conf.all.accept_redirects = 0
+net.ipv4.conf.default.accept_redirects = 0
+net.ipv4.conf.all.secure_redirects = 0
+net.ipv4.conf.default.secure_redirects = 0
+net.ipv4.conf.all.send_redirects = 0
+net.ipv4.conf.default.send_redirects = 0
+net.ipv4.conf.all.accept_source_route = 0
+net.ipv4.conf.default.accept_source_route = 0
+net.ipv4.conf.all.log_martians = 1
+net.ipv6.conf.all.accept_redirects = 0
+net.ipv6.conf.default.accept_redirects = 0
+kernel.kptr_restrict = 2
+kernel.dmesg_restrict = 1
+kernel.yama.ptrace_scope = 1
+fs.protected_hardlinks = 1
+fs.protected_symlinks = 1
+fs.protected_fifos = 2
+fs.protected_regular = 2
+SYSEOF
+        if sysctl -p "$SYSCTL_FILE" >/dev/null 2>&1; then
+            ok sysctl_applied "$SYSCTL_FILE"
+        else
+            warn sysctl_partial "$SYSCTL_FILE"
+        fi
+    fi
+fi
+
+# =============================================================================
 # Итог
 # =============================================================================
+write_rollback_meta
 LAST_STEP="$(t step_summary)"
 echo ""
 printf '%s━━━ %s ━━━%s\n' "$C_BOLD$C_CYAN" "$(t sum_title)" "$C_RESET"
 kv label_host "$(hostname)"
 kv label_ssh_port "$NEW_SSH_PORT"
 kv label_login "$NEW_USER_NAME"
-kv label_password_sudo "$USER_PASSWORD"
+kv label_password_sudo "${USER_PASSWORD:-$(t value_unchanged)}"
 kv label_root_login "root"
-kv label_root_password_console "$ROOT_PASSWORD"
+kv label_root_password_console "${ROOT_PASSWORD:-$(t value_unchanged)}"
 kv label_backups "$BACKUP_DIR"
 if [ "$ENABLE_2FA" = "y" ] && [ "$TFA_OK" = 1 ]; then
     kv sum_access "$(t sum_mode_key_otp)"
@@ -2444,36 +4089,49 @@ else
     printf '    %s/tcp\n' "$NEW_SSH_PORT"
 fi
 CREDS_SHOWN=1
+save_credentials
+save_state
 
 # =============================================================================
-# Финальная проверка входа с возможностью отката
+# Автопроверка доступа, отчёт, финальная проверка
 # =============================================================================
-echo ""
-printf '\n%s━━━ %s ━━━%s\n' "$C_BOLD$C_YELLOW" "$(t final_title)" "$C_RESET"
-msg final_open_new
-printf '    %s%s%s\n' "$C_BOLD" "$(t final_ssh_cmd "$NEW_SSH_PORT" "$NEW_USER_NAME")" "$C_RESET"
-if [ "$TFA_OK" = 1 ]; then
-    msg final_expect_code
+auto_verify_access
+write_report
+
+if [ "$AUTO_CHECK_OK" = 1 ]; then
+    echo ""
+    ok final_auto_ok
+    if [ "$NEED_REBOOT" = 1 ]; then
+        warn final_can_reboot
+    fi
+else
+    echo ""
+    printf '\n%s━━━ %s ━━━%s\n' "$C_BOLD$C_YELLOW" "$(t final_title)" "$C_RESET"
+    msg final_open_new
+    printf '    %s%s%s\n' "$C_BOLD" "$(t final_ssh_cmd "$NEW_SSH_PORT" "$NEW_USER_NAME")" "$C_RESET"
+    if [ "$TFA_OK" = 1 ]; then
+        msg final_expect_code
+    fi
+    msg final_then_sudo
+    msg final_check_root
+    echo ""
+    prompt final_prompt
+    ask INPUT_CHECK
+    case "${INPUT_CHECK,,}" in
+        n|no|н|нет|not|否|不)
+            rollback_ssh
+            echo ""
+            warn final_rollback_done
+            warn final_passwords_remain
+            ;;
+        *)
+            ok final_confirmed
+            if [ "$NEED_REBOOT" = 1 ]; then
+                warn final_can_reboot
+            fi
+            ;;
+    esac
 fi
-msg final_then_sudo
-msg final_check_root
-echo ""
-prompt final_prompt
-ask INPUT_CHECK
-case "${INPUT_CHECK,,}" in
-    n|no|н|нет|not|否|不)
-        rollback_ssh
-        echo ""
-        warn final_rollback_done
-        warn final_passwords_remain
-        ;;
-    *)
-        ok final_confirmed
-        if [ "$NEED_REBOOT" = 1 ]; then
-            warn final_can_reboot
-        fi
-        ;;
-esac
 
 echo ""
 printf '%s>>>%s %s\n' "$C_GREEN" "$C_RESET" "$(t final_all_done "$(hostname)")"
