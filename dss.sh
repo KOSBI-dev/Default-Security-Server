@@ -4,6 +4,9 @@
 # Запуск ТОЛЬКО на целевом Linux-сервере: sudo bash dss.sh
 # Если падает с "command not found" — на сервере выполни: sed -i 's/\r$//' dss.sh
 # Репозиторий: https://github.com/KOSBI-dev/Default-Security-Server
+# v7.2.8:
+#   - 2FA: google-authenticator -C генерирует секрет/QR, а OTP-код вводится
+#     через собственный _dss_read_line (Backspace/DEL работают корректно)
 # v7.2.7:
 #   - ask()/ask_secret(): собственный построчный ввод в raw-режиме вместо
 #     Readline (read -e): Backspace/DEL корректно удаляют ровно один символ,
@@ -222,7 +225,7 @@ set -E
 # =============================================================================
 # Глобальные переменные
 # =============================================================================
-SCRIPT_VERSION="v7.2.7"
+SCRIPT_VERSION="v7.2.8"
 LAST_STEP="Preparation"
 TS="$(date +%Y%m%d%H%M%S)"
 BACKUP_DIR="/root/dss-backup-$TS"
@@ -590,6 +593,7 @@ load_lang() {
 
         MSG[try_2fa]='Попытка %s/3. Отсканируй QR в приложении (Google Authenticator, Aegis и т.п.)'
         MSG[try_2fa_save]='и СОХРАНИ аварийные коды (emergency scratch codes).'
+        MSG[prompt_otp_code]='Код из приложения (6 цифр, -1 — пропустить): '
         MSG[ga_error]='google-authenticator завершился с ошибкой'
         MSG[ga_file_missing]='Файл %s не создан'
         MSG[otp_ok]='Код подтверждён'
@@ -1014,6 +1018,7 @@ load_lang() {
 
         MSG[try_2fa]='Attempt %s/3. Scan the QR code in your app (Google Authenticator, Aegis, etc.)'
         MSG[try_2fa_save]='and SAVE the emergency scratch codes.'
+        MSG[prompt_otp_code]='Code from app (6 digits, -1 — skip): '
         MSG[ga_error]='google-authenticator exited with an error'
         MSG[ga_file_missing]='File %s was not created'
         MSG[otp_ok]='Code confirmed'
@@ -1438,6 +1443,7 @@ load_lang() {
 
         MSG[try_2fa]='第 %s/3 次尝试。请在应用中扫描二维码（Google Authenticator、Aegis 等）'
         MSG[try_2fa_save]='并妥善保存紧急备用码（emergency scratch codes）。'
+        MSG[prompt_otp_code]='应用中的验证码（6 位数字，-1 — 跳过）：'
         MSG[ga_error]='google-authenticator 执行出错'
         MSG[ga_file_missing]='文件 %s 未创建'
         MSG[otp_ok]='验证码已确认'
@@ -4428,15 +4434,16 @@ if [ "$ENABLE_2FA" = "y" ]; then
         echo ""
         _ga_log="$(mktemp)"
         chmod 600 "$_ga_log" 2>/dev/null || true
-        # Вариант 2: один ввод кода — в самом google-authenticator (подтверждение).
-        # Вывод дублируем в файл, чтобы проверить маркер Code confirmed.
+        # Секрет и QR-код генерирует google-authenticator (-C — без своего
+        # запроса кода), а сам OTP-код вводится нашим _dss_read_line: так
+        # Backspace/DEL/^H работают одинаково во всех запросах скрипта.
         # google-authenticator рисует QR-код только если stdout — TTY, поэтому
         # через script (PTY) сохраняем QR и одновременно пишем вывод в tee-лог.
         if command -v script >/dev/null 2>&1; then
-            _ga_cmd="sudo -H -u \"$NEW_USER_NAME\" google-authenticator -t -d -f -r 3 -R 30 -w 17 -s \"$GA_FILE\""
+            _ga_cmd="sudo -H -u \"$NEW_USER_NAME\" google-authenticator -t -d -f -r 3 -R 30 -w 17 -C -s \"$GA_FILE\""
             script -q -e -c "$_ga_cmd" /dev/null 2>&1 | tee "$_ga_log"
         else
-            sudo -H -u "$NEW_USER_NAME" google-authenticator -t -d -f -r 3 -R 30 -w 17 -s "$GA_FILE" 2>&1 | tee "$_ga_log"
+            sudo -H -u "$NEW_USER_NAME" google-authenticator -t -d -f -r 3 -R 30 -w 17 -C -s "$GA_FILE" 2>&1 | tee "$_ga_log"
         fi
         _ga_rc=${PIPESTATUS[0]}
         if [ "$_ga_rc" -ne 0 ]; then
@@ -4449,12 +4456,30 @@ if [ "$ENABLE_2FA" = "y" ]; then
             rm -f "$_ga_log"
             continue
         fi
-        if grep -q "Code confirmation skipped" "$_ga_log"; then
-            warn ga_confirm_skipped
+        prompt prompt_otp_code
+        ask INPUT_OTP
+        INPUT_OTP="${INPUT_OTP// /}"
+        case "$INPUT_OTP" in
+            -1)
+                warn ga_confirm_skipped
+                rm -f "$_ga_log"
+                continue
+                ;;
+        esac
+        if ! [[ "$INPUT_OTP" =~ ^[0-9]{6}$ ]]; then
+            warn ga_not_confirmed
             rm -f "$_ga_log"
             continue
         fi
-        if ! grep -q "Code confirmed" "$_ga_log"; then
+        _otp_ok=0
+        for _off in -1 0 1; do
+            _calc="$(totp_from_ga_file "$GA_FILE" "$_off" 2>/dev/null || true)"
+            if [ -n "$_calc" ] && [ "$_calc" = "$INPUT_OTP" ]; then
+                _otp_ok=1
+                break
+            fi
+        done
+        if [ "$_otp_ok" != 1 ]; then
             warn ga_not_confirmed
             rm -f "$_ga_log"
             continue
