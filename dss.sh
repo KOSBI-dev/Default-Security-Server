@@ -4,6 +4,17 @@
 # Запуск ТОЛЬКО на целевом Linux-сервере: sudo bash dss.sh
 # Если падает с "command not found" — на сервере выполни: sed -i 's/\r$//' dss.sh
 # Репозиторий: https://github.com/KOSBI-dev/Default-Security-Server
+# v7.2.0:
+#   - Tailscale / Headscale: --tailscale, --tailscale-auth-key-file,
+#     --tailscale-login-server; официальный репозиторий, auth key через файл или
+#     скрытый ввод, --auth-key=file:..., проверка tailscaled, откат
+#   - ZeroTier: --zerotier, --zerotier-network, --zerotier-network-file;
+#     официальный репозиторий, join сети, проверка zerotier-one, откат
+#   - предупреждение о возможном изменении DNS/маршрутов при VPN/tunnel
+# v7.1.0:
+#   - Cloudflare Tunnel (cloudflared): --cloudflare-tunnel, скрытый ввод токена
+#     или --cloudflare-tunnel-token-file, официальный репозиторий с GPG,
+#     отдельный systemd-юнит с hardening, проверка службы и откат
 # v7.0.0:
 #   - CLI-флаги (--help, --lang, --user, --port, --key-file, --no-2fa, --netbird,
 #     --netbird-key-file, --skip-upgrade, --auto-updates, --sysctl-hardening,
@@ -152,7 +163,7 @@ set -E
 # =============================================================================
 # Глобальные переменные
 # =============================================================================
-SCRIPT_VERSION="v7.0.0"
+SCRIPT_VERSION="v7.2.0"
 LAST_STEP="Preparation"
 TS="$(date +%Y%m%d%H%M%S)"
 BACKUP_DIR="/root/dss-backup-$TS"
@@ -166,7 +177,7 @@ PAM_SSHD="/etc/pam.d/sshd"
 SUDOERS_FILE="/etc/sudoers.d/99-sudousers"
 F2B_JAIL_FILE="/etc/fail2ban/jail.d/99-dss.local"
 SYSCTL_FILE="/etc/sysctl.d/99-dss-hardening.conf"
-TOTAL_STEPS=15
+TOTAL_STEPS=18
 
 # CLI / режимы
 LOG_ENABLED=0
@@ -186,6 +197,33 @@ OPT_ALLOW_UNSYNCED_NTP="${DSS_ALLOW_UNSYNCED_NTP:-0}"
 OPT_FORCE_CONTAINER=0
 OPT_KEEP_PORT=0
 OPT_KEEP_PASSWORDS=0
+OPT_CLOUDFLARE=""
+OPT_CLOUDFLARE_TOKEN_FILE=""
+ENABLE_CLOUDFLARE="n"
+CLOUDFLARE_TUNNEL_TOKEN="${CLOUDFLARE_TUNNEL_TOKEN:-}"
+CLOUDFLARED_FILES_CREATED=""
+CLOUDFLARED_SERVICE_CREATED=0
+CLOUDFLARE_INSTALLED=0
+OPT_TAILSCALE=""
+OPT_TAILSCALE_AUTH_KEY_FILE=""
+OPT_TAILSCALE_LOGIN=""
+ENABLE_TAILSCALE="n"
+TAILSCALE_AUTH_KEY="${TAILSCALE_AUTH_KEY:-}"
+TAILSCALE_LOGIN_SERVER=""
+TAILSCALE_FILES_CREATED=""
+TAILSCALE_NEW=0
+TAILSCALE_INSTALLED=0
+TAILSCALE_CONNECTED=0
+TS_KEY_TMP=""
+OPT_ZEROTIER=""
+OPT_ZEROTIER_NETWORK=""
+OPT_ZEROTIER_NETWORK_FILE=""
+ENABLE_ZEROTIER="n"
+ZEROTIER_NETWORK_ID="${ZEROTIER_NETWORK_ID:-}"
+ZEROTIER_FILES_CREATED=""
+ZEROTIER_NEW=0
+ZEROTIER_INSTALLED=0
+ZEROTIER_JOINED=0
 UPDATES_ENABLED=0
 SYSCTL_ENABLED=0
 PUBKEY_LIST=()
@@ -556,7 +594,7 @@ load_lang() {
         MSG[final_all_done]='Всё готово. Хост: %s.'
         MSG[final_script_done]='Скрипт %s завершён.'
         MSG[script_removed]='Локальная копия скрипта удалена.'
-        MSG[help_text]='DSS — скрипт начальной настройки безопасности Linux-сервера\n\nИспользование: sudo bash dss.sh [опции]\n\nОпции:\n  -h, --help                 показать эту справку\n  --lang ru|en|zh            язык интерфейса\n  --user NAME                имя нового пользователя (по умолчанию userssh)\n  --port N                   порт SSH (1024-65535)\n  --key-file PATH            файл с публичным SSH-ключом (можно несколько раз)\n  --no-2fa                   не включать 2FA\n  --netbird                  установить NetBird\n  --netbird-key KEY          setup key NetBird\n  --netbird-key-file PATH    файл с setup key NetBird\n  --skip-upgrade             пропустить обновление системы\n  --auto-updates             включить автообновления безопасности\n  --sysctl-hardening         включить sysctl-харденинг\n  --dry-run, --check         проверить окружение и показать план без изменений\n  --save-creds               сохранить пароли в /root/dss-credentials-<ts>.txt\n  --keep-port                использовать сохранённый порт из /etc/dss.conf\n  --keep-passwords           не менять существующие пароли пользователя и root\n  --keep-script              не удалять локальную копию скрипта\n  --allow-unsynced-ntp       разрешить 2FA без синхронизации NTP\n  --force-container          разрешить запуск в контейнере\n  --rollback                 откатить изменения из последнего бэкапа\n  --yes                      не задавать подтверждающих вопросов\n  --quiet                    меньше информационного вывода\n\nПеременные окружения: DSS_LANG, NEW_SSH_PORT, PUBKEY, SKIP_UPGRADE, NETBIRD_OPEN_WEB, DSS_KEEP_SCRIPT, DEBUG, NO_COLOR'
+        MSG[help_text]='DSS — скрипт начальной настройки безопасности Linux-сервера\n\nИспользование: sudo bash dss.sh [опции]\n\nОпции:\n  -h, --help                 показать эту справку\n  --lang ru|en|zh            язык интерфейса\n  --user NAME                имя нового пользователя (по умолчанию userssh)\n  --port N                   порт SSH (1024-65535)\n  --key-file PATH            файл с публичным SSH-ключом (можно несколько раз)\n  --no-2fa                   не включать 2FA\n  --netbird                  установить NetBird\n  --netbird-key KEY          setup key NetBird\n  --netbird-key-file PATH    файл с setup key NetBird\n  --cloudflare-tunnel        установить Cloudflare Tunnel (cloudflared)\n  --cloudflare-tunnel-token-file PATH  файл с токеном Cloudflare Tunnel\n  --tailscale                установить Tailscale (или подключить к Headscale)\n  --tailscale-auth-key-file PATH  файл с auth key Tailscale\n  --tailscale-login-server URL    URL control-сервера Headscale\n  --zerotier                 установить ZeroTier\n  --zerotier-network ID      ID сети ZeroTier (16 hex-символов)\n  --zerotier-network-file PATH    файл с ID сети ZeroTier\n  --skip-upgrade             пропустить обновление системы\n  --auto-updates             включить автообновления безопасности\n  --sysctl-hardening         включить sysctl-харденинг\n  --dry-run, --check         проверить окружение и показать план без изменений\n  --save-creds               сохранить пароли в /root/dss-credentials-<ts>.txt\n  --keep-port                использовать сохранённый порт из /etc/dss.conf\n  --keep-passwords           не менять существующие пароли пользователя и root\n  --keep-script              не удалять локальную копию скрипта\n  --allow-unsynced-ntp       разрешить 2FA без синхронизации NTP\n  --force-container          разрешить запуск в контейнере\n  --rollback                 откатить изменения из последнего бэкапа\n  --yes                      не задавать подтверждающих вопросов\n  --quiet                    меньше информационного вывода\n\nПеременные окружения: DSS_LANG, NEW_SSH_PORT, PUBKEY, SKIP_UPGRADE, NETBIRD_OPEN_WEB, DSS_KEEP_SCRIPT, DEBUG, NO_COLOR'
         MSG[cli_unknown]='Неизвестная опция: %s (см. --help)'
         MSG[cli_missing_arg]='Для опции %s нужно значение'
         MSG[cli_lang_invalid]='Неподдерживаемый язык: %s'
@@ -663,6 +701,63 @@ load_lang() {
         MSG[netbird_systemd_hardened]='Для службы netbird применён systemd-харденинг'
         MSG[f2b_nft_fallback]='Использую nftables-allports для fail2ban'
         MSG[f2b_jail_written]='Конфиг fail2ban записан в %s'
+        MSG[step16]='Cloudflare Tunnel'
+        MSG[prompt_cloudflare]='Установить Cloudflare Tunnel (cloudflared)? (y/n) [n]: '
+        MSG[prompt_cloudflare_token]='Токен Cloudflare Tunnel (Enter — только установить): '
+        MSG[cf_disabled]='Cloudflare Tunnel отключён (включается флагом --cloudflare-tunnel)'
+        MSG[cf_downloading]='Настраиваю репозиторий Cloudflare...'
+        MSG[cf_installing]='Устанавливаю cloudflared...'
+        MSG[cf_installed]='cloudflared установлен: %s'
+        MSG[cf_install_failed]='Не удалось установить cloudflared'
+        MSG[cf_repo_failed]='Не удалось настроить репозиторий Cloudflare'
+        MSG[cf_no_token]='Токен не задан — установлен только cloudflared. Подключение: cloudflared service install <TOKEN>'
+        MSG[cf_token_invalid]='Неверный формат токена Cloudflare Tunnel'
+        MSG[cf_token_file_missing]='Файл токена Cloudflare Tunnel не найден: %s'
+        MSG[cf_token_loaded_file]='Токен Cloudflare Tunnel загружен из %s'
+        MSG[cf_configured]='Служба Cloudflare Tunnel настроена'
+        MSG[cf_running]='Служба cloudflared работает'
+        MSG[cf_not_running]='Служба cloudflared НЕ запущена: journalctl -u cloudflared -n 30'
+        MSG[sum_cloudflare]='Cloudflare Tunnel'
+        MSG[rollback_file_removed]='Удалён созданный файл: %s'
+        MSG[step17]='Tailscale / Headscale'
+        MSG[step18]='ZeroTier'
+        MSG[prompt_tailscale]='Установить Tailscale (или подключить к Headscale)? (y/n) [n]: '
+        MSG[prompt_tailscale_authkey]='Auth key Tailscale (Enter — только установить): '
+        MSG[prompt_tailscale_login]='URL control-сервера Headscale (Enter — облако Tailscale): '
+        MSG[prompt_zerotier]='Установить ZeroTier? (y/n) [n]: '
+        MSG[prompt_zerotier_network]='ID сети ZeroTier (16 hex-символов, Enter — только установить): '
+        MSG[ts_disabled]='Tailscale отключён (включается флагом --tailscale)'
+        MSG[ts_preparing_repo]='Настраиваю репозиторий Tailscale...'
+        MSG[ts_installing]='Устанавливаю Tailscale...'
+        MSG[ts_installed]='Tailscale установлен: %s'
+        MSG[ts_install_failed]='Не удалось установить Tailscale'
+        MSG[ts_repo_failed]='Не удалось настроить репозиторий Tailscale'
+        MSG[ts_no_key]='Auth key не задан — Tailscale установлен без подключения. Подключение: tailscale up (или tailscale up --login-server URL)'
+        MSG[ts_connected]='Tailscale подключён'
+        MSG[ts_up_failed]='tailscale up завершился с ошибкой (проверь auth key / login server)'
+        MSG[ts_service_running]='Служба tailscaled работает'
+        MSG[ts_service_not_running]='Служба tailscaled НЕ запущена: journalctl -u tailscaled -n 30'
+        MSG[ts_authkey_file_missing]='Файл auth key Tailscale не найден: %s'
+        MSG[ts_authkey_loaded_file]='Auth key Tailscale загружен из %s'
+        MSG[ts_authkey_invalid]='Неверный формат auth key Tailscale'
+        MSG[ts_login_invalid]='Неверный URL control-сервера Headscale: %s'
+        MSG[zt_disabled]='ZeroTier отключён (включается флагом --zerotier)'
+        MSG[zt_preparing_repo]='Настраиваю репозиторий ZeroTier...'
+        MSG[zt_installing]='Устанавливаю ZeroTier...'
+        MSG[zt_installed]='ZeroTier установлен: %s'
+        MSG[zt_install_failed]='Не удалось установить ZeroTier'
+        MSG[zt_repo_failed]='Не удалось настроить репозиторий ZeroTier'
+        MSG[zt_no_network]='ID сети не задан — ZeroTier установлен без подключения. Подключение: zerotier-cli join <NETWORK_ID>'
+        MSG[zt_network_invalid]='ID сети ZeroTier должен состоять из 16 hex-символов'
+        MSG[zt_network_file_missing]='Файл с ID сети ZeroTier не найден: %s'
+        MSG[zt_network_loaded_file]='ID сети ZeroTier загружен из %s'
+        MSG[zt_joined]='Запрос на подключение к сети ZeroTier отправлен: %s'
+        MSG[zt_join_failed]='Не удалось подключиться к сети ZeroTier %s'
+        MSG[zt_service_running]='Служба zerotier-one работает'
+        MSG[zt_service_not_running]='Служба zerotier-one НЕ запущена: journalctl -u zerotier-one -n 30'
+        MSG[sum_tailscale]='Tailscale'
+        MSG[sum_zerotier]='ZeroTier'
+        MSG[vpn_dns_warn]='VPN/tunnel может изменить DNS и маршруты — не закрывай консоль провайдера до проверки доступа'
         ;;
     en)
         MSG[app_title]='DSS %s — Default Security Server'
@@ -920,7 +1015,7 @@ load_lang() {
         MSG[final_all_done]='All done. Host: %s.'
         MSG[final_script_done]='Script %s finished.'
         MSG[script_removed]='Local copy of the script removed.'
-        MSG[help_text]='DSS — Linux server initial security hardening script\n\nUsage: sudo bash dss.sh [options]\n\nOptions:\n  -h, --help                 show this help\n  --lang ru|en|zh            interface language\n  --user NAME                new user name (default userssh)\n  --port N                   SSH port (1024-65535)\n  --key-file PATH            public SSH key file (can be repeated)\n  --no-2fa                   do not enable 2FA\n  --netbird                  install NetBird\n  --netbird-key KEY          NetBird setup key\n  --netbird-key-file PATH    file with NetBird setup key\n  --skip-upgrade             skip system update\n  --auto-updates             enable automatic security updates\n  --sysctl-hardening         enable sysctl hardening\n  --dry-run, --check         check environment and show plan without changes\n  --save-creds               save passwords to /root/dss-credentials-<ts>.txt\n  --keep-port                use saved SSH port from /etc/dss.conf\n  --keep-passwords           do not change existing user and root passwords\n  --keep-script              do not delete local copy of the script\n  --allow-unsynced-ntp       allow 2FA without NTP synchronization\n  --force-container          allow running inside a container\n  --rollback                 roll back changes from the latest backup\n  --yes                      do not ask confirmation questions\n  --quiet                    less informational output\n\nEnvironment variables: DSS_LANG, NEW_SSH_PORT, PUBKEY, SKIP_UPGRADE, NETBIRD_OPEN_WEB, DSS_KEEP_SCRIPT, DEBUG, NO_COLOR'
+        MSG[help_text]='DSS — Linux server initial security hardening script\n\nUsage: sudo bash dss.sh [options]\n\nOptions:\n  -h, --help                 show this help\n  --lang ru|en|zh            interface language\n  --user NAME                new user name (default userssh)\n  --port N                   SSH port (1024-65535)\n  --key-file PATH            public SSH key file (can be repeated)\n  --no-2fa                   do not enable 2FA\n  --netbird                  install NetBird\n  --netbird-key KEY          NetBird setup key\n  --netbird-key-file PATH    file with NetBird setup key\n  --cloudflare-tunnel        install Cloudflare Tunnel (cloudflared)\n  --cloudflare-tunnel-token-file PATH  file with Cloudflare Tunnel token\n  --tailscale                install Tailscale (or connect to Headscale)\n  --tailscale-auth-key-file PATH  file with Tailscale auth key\n  --tailscale-login-server URL    Headscale/control server URL\n  --zerotier                 install ZeroTier\n  --zerotier-network ID      ZeroTier network ID (16 hex chars)\n  --zerotier-network-file PATH    file with ZeroTier network ID\n  --skip-upgrade             skip system update\n  --auto-updates             enable automatic security updates\n  --sysctl-hardening         enable sysctl hardening\n  --dry-run, --check         check environment and show plan without changes\n  --save-creds               save passwords to /root/dss-credentials-<ts>.txt\n  --keep-port                use saved SSH port from /etc/dss.conf\n  --keep-passwords           do not change existing user and root passwords\n  --keep-script              do not delete local copy of the script\n  --allow-unsynced-ntp       allow 2FA without NTP synchronization\n  --force-container          allow running inside a container\n  --rollback                 roll back changes from the latest backup\n  --yes                      do not ask confirmation questions\n  --quiet                    less informational output\n\nEnvironment variables: DSS_LANG, NEW_SSH_PORT, PUBKEY, SKIP_UPGRADE, NETBIRD_OPEN_WEB, DSS_KEEP_SCRIPT, DEBUG, NO_COLOR'
         MSG[cli_unknown]='Unknown option: %s (see --help)'
         MSG[cli_missing_arg]='Option %s requires a value'
         MSG[cli_lang_invalid]='Unsupported language: %s'
@@ -1027,6 +1122,63 @@ load_lang() {
         MSG[netbird_systemd_hardened]='systemd hardening applied to netbird service'
         MSG[f2b_nft_fallback]='Using nftables-allports for fail2ban'
         MSG[f2b_jail_written]='fail2ban config written to %s'
+        MSG[step16]='Cloudflare Tunnel'
+        MSG[prompt_cloudflare]='Install Cloudflare Tunnel (cloudflared)? (y/n) [n]: '
+        MSG[prompt_cloudflare_token]='Cloudflare Tunnel token (Enter — install only): '
+        MSG[cf_disabled]='Cloudflare Tunnel disabled (enable with --cloudflare-tunnel)'
+        MSG[cf_downloading]='Configuring Cloudflare package repository...'
+        MSG[cf_installing]='Installing cloudflared...'
+        MSG[cf_installed]='cloudflared installed: %s'
+        MSG[cf_install_failed]='Failed to install cloudflared'
+        MSG[cf_repo_failed]='Failed to configure Cloudflare package repository'
+        MSG[cf_no_token]='Token not provided — cloudflared installed only. Connect with: cloudflared service install <TOKEN>'
+        MSG[cf_token_invalid]='Invalid Cloudflare Tunnel token format'
+        MSG[cf_token_file_missing]='Cloudflare Tunnel token file not found: %s'
+        MSG[cf_token_loaded_file]='Cloudflare Tunnel token loaded from %s'
+        MSG[cf_configured]='Cloudflare Tunnel service configured'
+        MSG[cf_running]='cloudflared service is running'
+        MSG[cf_not_running]='cloudflared service is NOT running: journalctl -u cloudflared -n 30'
+        MSG[sum_cloudflare]='Cloudflare Tunnel'
+        MSG[rollback_file_removed]='Removed created file: %s'
+        MSG[step17]='Tailscale / Headscale'
+        MSG[step18]='ZeroTier'
+        MSG[prompt_tailscale]='Install Tailscale (or connect to Headscale)? (y/n) [n]: '
+        MSG[prompt_tailscale_authkey]='Tailscale auth key (Enter — install only): '
+        MSG[prompt_tailscale_login]='Headscale/control server URL (Enter — Tailscale cloud): '
+        MSG[prompt_zerotier]='Install ZeroTier? (y/n) [n]: '
+        MSG[prompt_zerotier_network]='ZeroTier network ID (16 hex chars, Enter — install only): '
+        MSG[ts_disabled]='Tailscale disabled (enable with --tailscale)'
+        MSG[ts_preparing_repo]='Configuring Tailscale package repository...'
+        MSG[ts_installing]='Installing Tailscale...'
+        MSG[ts_installed]='Tailscale installed: %s'
+        MSG[ts_install_failed]='Failed to install Tailscale'
+        MSG[ts_repo_failed]='Failed to configure Tailscale package repository'
+        MSG[ts_no_key]='Auth key not provided — Tailscale installed only. Connect with: tailscale up (or tailscale up --login-server URL)'
+        MSG[ts_connected]='Tailscale connected'
+        MSG[ts_up_failed]='tailscale up failed (check auth key / login server)'
+        MSG[ts_service_running]='tailscaled service is running'
+        MSG[ts_service_not_running]='tailscaled service is NOT running: journalctl -u tailscaled -n 30'
+        MSG[ts_authkey_file_missing]='Tailscale auth key file not found: %s'
+        MSG[ts_authkey_loaded_file]='Tailscale auth key loaded from %s'
+        MSG[ts_authkey_invalid]='Invalid Tailscale auth key format'
+        MSG[ts_login_invalid]='Invalid Headscale/control server URL: %s'
+        MSG[zt_disabled]='ZeroTier disabled (enable with --zerotier)'
+        MSG[zt_preparing_repo]='Configuring ZeroTier package repository...'
+        MSG[zt_installing]='Installing ZeroTier...'
+        MSG[zt_installed]='ZeroTier installed: %s'
+        MSG[zt_install_failed]='Failed to install ZeroTier'
+        MSG[zt_repo_failed]='Failed to configure ZeroTier package repository'
+        MSG[zt_no_network]='Network ID not provided — ZeroTier installed only. Join with: zerotier-cli join <NETWORK_ID>'
+        MSG[zt_network_invalid]='ZeroTier network ID must be 16 hex characters'
+        MSG[zt_network_file_missing]='ZeroTier network ID file not found: %s'
+        MSG[zt_network_loaded_file]='ZeroTier network ID loaded from %s'
+        MSG[zt_joined]='ZeroTier join requested for network %s'
+        MSG[zt_join_failed]='ZeroTier join failed for network %s'
+        MSG[zt_service_running]='zerotier-one service is running'
+        MSG[zt_service_not_running]='zerotier-one service is NOT running: journalctl -u zerotier-one -n 30'
+        MSG[sum_tailscale]='Tailscale'
+        MSG[sum_zerotier]='ZeroTier'
+        MSG[vpn_dns_warn]='VPN/tunnel software may change DNS and routes — keep provider console access until verified'
         ;;
     zh)
         MSG[app_title]='DSS %s — 默认安全服务器'
@@ -1284,7 +1436,7 @@ load_lang() {
         MSG[final_all_done]='全部完成。主机：%s。'
         MSG[final_script_done]='脚本 %s 已完成。'
         MSG[script_removed]='脚本的本地副本已删除。'
-        MSG[help_text]='DSS — Linux 服务器初始安全加固脚本\n\n用法：sudo bash dss.sh [选项]\n\n选项：\n  -h, --help                 显示此帮助\n  --lang ru|en|zh            界面语言\n  --user NAME                新用户名（默认 userssh）\n  --port N                   SSH 端口（1024-65535）\n  --key-file PATH            公钥文件（可重复指定）\n  --no-2fa                   不启用 2FA\n  --netbird                  安装 NetBird\n  --netbird-key KEY          NetBird setup key\n  --netbird-key-file PATH    包含 NetBird setup key 的文件\n  --skip-upgrade             跳过系统更新\n  --auto-updates             启用自动安全更新\n  --sysctl-hardening         启用 sysctl 加固\n  --dry-run, --check         检查环境并显示计划，不做更改\n  --save-creds               将密码保存到 /root/dss-credentials-<ts>.txt\n  --keep-port                使用 /etc/dss.conf 中保存的 SSH 端口\n  --keep-passwords           不修改现有用户和 root 密码\n  --keep-script              不删除脚本的本地副本\n  --allow-unsynced-ntp       允许在未同步 NTP 时启用 2FA\n  --force-container          允许在容器内运行\n  --rollback                 从最新备份回滚更改\n  --yes                      不询问确认问题\n  --quiet                    减少信息输出\n\n环境变量：DSS_LANG, NEW_SSH_PORT, PUBKEY, SKIP_UPGRADE, NETBIRD_OPEN_WEB, DSS_KEEP_SCRIPT, DEBUG, NO_COLOR'
+        MSG[help_text]='DSS — Linux 服务器初始安全加固脚本\n\n用法：sudo bash dss.sh [选项]\n\n选项：\n  -h, --help                 显示此帮助\n  --lang ru|en|zh            界面语言\n  --user NAME                新用户名（默认 userssh）\n  --port N                   SSH 端口（1024-65535）\n  --key-file PATH            公钥文件（可重复指定）\n  --no-2fa                   不启用 2FA\n  --netbird                  安装 NetBird\n  --netbird-key KEY          NetBird setup key\n  --netbird-key-file PATH    包含 NetBird setup key 的文件\n  --cloudflare-tunnel        安装 Cloudflare Tunnel（cloudflared）\n  --cloudflare-tunnel-token-file PATH  Cloudflare Tunnel 令牌文件\n  --tailscale                安装 Tailscale（或连接 Headscale）\n  --tailscale-auth-key-file PATH  Tailscale auth key 文件\n  --tailscale-login-server URL    Headscale/控制服务器 URL\n  --zerotier                 安装 ZeroTier\n  --zerotier-network ID      ZeroTier 网络 ID（16 位十六进制）\n  --zerotier-network-file PATH    ZeroTier 网络 ID 文件\n  --skip-upgrade             跳过系统更新\n  --auto-updates             启用自动安全更新\n  --sysctl-hardening         启用 sysctl 加固\n  --dry-run, --check         检查环境并显示计划，不做更改\n  --save-creds               将密码保存到 /root/dss-credentials-<ts>.txt\n  --keep-port                使用 /etc/dss.conf 中保存的 SSH 端口\n  --keep-passwords           不修改现有用户和 root 密码\n  --keep-script              不删除脚本的本地副本\n  --allow-unsynced-ntp       允许在未同步 NTP 时启用 2FA\n  --force-container          允许在容器内运行\n  --rollback                 从最新备份回滚更改\n  --yes                      不询问确认问题\n  --quiet                    减少信息输出\n\n环境变量：DSS_LANG, NEW_SSH_PORT, PUBKEY, SKIP_UPGRADE, NETBIRD_OPEN_WEB, DSS_KEEP_SCRIPT, DEBUG, NO_COLOR'
         MSG[cli_unknown]='未知选项：%s（参见 --help）'
         MSG[cli_missing_arg]='选项 %s 需要一个值'
         MSG[cli_lang_invalid]='不支持的语言：%s'
@@ -1391,6 +1543,63 @@ load_lang() {
         MSG[netbird_systemd_hardened]='已对 netbird 服务应用 systemd 加固'
         MSG[f2b_nft_fallback]='fail2ban 使用 nftables-allports'
         MSG[f2b_jail_written]='fail2ban 配置已写入 %s'
+        MSG[step16]='Cloudflare Tunnel'
+        MSG[prompt_cloudflare]='是否安装 Cloudflare Tunnel（cloudflared）？(y/n) [n]：'
+        MSG[prompt_cloudflare_token]='Cloudflare Tunnel 令牌（回车 — 仅安装）：'
+        MSG[cf_disabled]='Cloudflare Tunnel 已禁用（使用 --cloudflare-tunnel 启用）'
+        MSG[cf_downloading]='正在配置 Cloudflare 软件源...'
+        MSG[cf_installing]='正在安装 cloudflared...'
+        MSG[cf_installed]='cloudflared 已安装：%s'
+        MSG[cf_install_failed]='安装 cloudflared 失败'
+        MSG[cf_repo_failed]='配置 Cloudflare 软件源失败'
+        MSG[cf_no_token]='未提供令牌 — 仅安装了 cloudflared。连接命令：cloudflared service install <TOKEN>'
+        MSG[cf_token_invalid]='Cloudflare Tunnel 令牌格式无效'
+        MSG[cf_token_file_missing]='未找到 Cloudflare Tunnel 令牌文件：%s'
+        MSG[cf_token_loaded_file]='已从 %s 加载 Cloudflare Tunnel 令牌'
+        MSG[cf_configured]='Cloudflare Tunnel 服务已配置'
+        MSG[cf_running]='cloudflared 服务正在运行'
+        MSG[cf_not_running]='cloudflared 服务未运行：journalctl -u cloudflared -n 30'
+        MSG[sum_cloudflare]='Cloudflare Tunnel'
+        MSG[rollback_file_removed]='已移除创建的文件：%s'
+        MSG[step17]='Tailscale / Headscale'
+        MSG[step18]='ZeroTier'
+        MSG[prompt_tailscale]='是否安装 Tailscale（或连接 Headscale）？(y/n) [n]：'
+        MSG[prompt_tailscale_authkey]='Tailscale auth key（回车 — 仅安装）：'
+        MSG[prompt_tailscale_login]='Headscale/控制服务器 URL（回车 — Tailscale 云）：'
+        MSG[prompt_zerotier]='是否安装 ZeroTier？(y/n) [n]：'
+        MSG[prompt_zerotier_network]='ZeroTier 网络 ID（16 位十六进制，回车 — 仅安装）：'
+        MSG[ts_disabled]='Tailscale 已禁用（使用 --tailscale 启用）'
+        MSG[ts_preparing_repo]='正在配置 Tailscale 软件源...'
+        MSG[ts_installing]='正在安装 Tailscale...'
+        MSG[ts_installed]='Tailscale 已安装：%s'
+        MSG[ts_install_failed]='安装 Tailscale 失败'
+        MSG[ts_repo_failed]='配置 Tailscale 软件源失败'
+        MSG[ts_no_key]='未提供 auth key — 仅安装了 Tailscale。连接命令：tailscale up（或 tailscale up --login-server URL）'
+        MSG[ts_connected]='Tailscale 已连接'
+        MSG[ts_up_failed]='tailscale up 失败（请检查 auth key / login server）'
+        MSG[ts_service_running]='tailscaled 服务正在运行'
+        MSG[ts_service_not_running]='tailscaled 服务未运行：journalctl -u tailscaled -n 30'
+        MSG[ts_authkey_file_missing]='未找到 Tailscale auth key 文件：%s'
+        MSG[ts_authkey_loaded_file]='已从 %s 加载 Tailscale auth key'
+        MSG[ts_authkey_invalid]='Tailscale auth key 格式无效'
+        MSG[ts_login_invalid]='Headscale/控制服务器 URL 无效：%s'
+        MSG[zt_disabled]='ZeroTier 已禁用（使用 --zerotier 启用）'
+        MSG[zt_preparing_repo]='正在配置 ZeroTier 软件源...'
+        MSG[zt_installing]='正在安装 ZeroTier...'
+        MSG[zt_installed]='ZeroTier 已安装：%s'
+        MSG[zt_install_failed]='安装 ZeroTier 失败'
+        MSG[zt_repo_failed]='配置 ZeroTier 软件源失败'
+        MSG[zt_no_network]='未提供网络 ID — 仅安装了 ZeroTier。加入命令：zerotier-cli join <NETWORK_ID>'
+        MSG[zt_network_invalid]='ZeroTier 网络 ID 必须是 16 位十六进制字符'
+        MSG[zt_network_file_missing]='未找到 ZeroTier 网络 ID 文件：%s'
+        MSG[zt_network_loaded_file]='已从 %s 加载 ZeroTier 网络 ID'
+        MSG[zt_joined]='已发送 ZeroTier 网络加入请求：%s'
+        MSG[zt_join_failed]='加入 ZeroTier 网络失败：%s'
+        MSG[zt_service_running]='zerotier-one 服务正在运行'
+        MSG[zt_service_not_running]='zerotier-one 服务未运行：journalctl -u zerotier-one -n 30'
+        MSG[sum_tailscale]='Tailscale'
+        MSG[sum_zerotier]='ZeroTier'
+        MSG[vpn_dns_warn]='VPN/Tunnel 可能会修改 DNS 和路由 — 验证访问前请保留服务商控制台'
         ;;
     esac
 }
@@ -1750,7 +1959,50 @@ rollback_ssh() {
     if [ -n "${AUTO_UPDATES_FILES_CREATED:-}" ]; then
         for _f in $AUTO_UPDATES_FILES_CREATED; do
             rm -f "$_f" 2>/dev/null
-            ok_i rollback_fw_removed "$_f"
+            ok_i rollback_file_removed "$_f"
+        done
+    fi
+
+    # Cloudflare Tunnel: остановить/удалить созданное
+    if [ "${CLOUDFLARED_SERVICE_CREATED:-0}" = 1 ]; then
+        systemctl disable --now cloudflared.service >/dev/null 2>&1 || true
+    fi
+    if [ -n "${CLOUDFLARED_FILES_CREATED:-}" ]; then
+        for _f in $CLOUDFLARED_FILES_CREATED; do
+            if [ -e "$_f" ]; then
+                rm -f "$_f" 2>/dev/null
+                ok_i rollback_file_removed "$_f"
+            fi
+        done
+        systemctl daemon-reload >/dev/null 2>&1 || true
+    fi
+
+    # Tailscale / Headscale
+    if [ "${TAILSCALE_NEW:-0}" = 1 ]; then
+        systemctl disable --now tailscaled >/dev/null 2>&1 || true
+    fi
+    if [ -n "${TAILSCALE_FILES_CREATED:-}" ]; then
+        for _f in $TAILSCALE_FILES_CREATED; do
+            if [ -e "$_f" ]; then
+                rm -f "$_f" 2>/dev/null
+                ok_i rollback_file_removed "$_f"
+            fi
+        done
+    fi
+
+    # ZeroTier
+    if [ "${ZEROTIER_JOINED:-0}" = 1 ] && [ -n "${ZEROTIER_NETWORK_ID:-}" ] && command -v zerotier-cli >/dev/null 2>&1; then
+        zerotier-cli leave "$ZEROTIER_NETWORK_ID" >/dev/null 2>&1 || true
+    fi
+    if [ "${ZEROTIER_NEW:-0}" = 1 ]; then
+        systemctl disable --now zerotier-one >/dev/null 2>&1 || true
+    fi
+    if [ -n "${ZEROTIER_FILES_CREATED:-}" ]; then
+        for _f in $ZEROTIER_FILES_CREATED; do
+            if [ -e "$_f" ]; then
+                rm -f "$_f" 2>/dev/null
+                ok_i rollback_file_removed "$_f"
+            fi
         done
     fi
 
@@ -1798,6 +2050,7 @@ on_exit() {
     trap - ERR
     cleanup_auto_test
     rm -f "${_ga_log:-}" 2>/dev/null || true
+    rm -f "${TS_KEY_TMP:-}" 2>/dev/null || true
     if [ -n "${INTERRUPTED:-}" ]; then
         warn signal_interrupted "$INTERRUPTED"
     fi
@@ -1916,6 +2169,37 @@ parse_cli_args() {
                 OPT_NETBIRD_KEY_FILE="$1"; shift
                 ;;
             --netbird-key-file=*) OPT_NETBIRD_KEY_FILE="${_arg#*=}" ;;
+            --cloudflare-tunnel) OPT_CLOUDFLARE="y" ;;
+            --no-cloudflare-tunnel) OPT_CLOUDFLARE="n" ;;
+            --cloudflare-tunnel-token-file)
+                if [ "$#" -lt 1 ]; then err cli_missing_arg "$_arg"; exit 2; fi
+                OPT_CLOUDFLARE_TOKEN_FILE="$1"; shift
+                ;;
+            --cloudflare-tunnel-token-file=*) OPT_CLOUDFLARE_TOKEN_FILE="${_arg#*=}" ;;
+            --tailscale) OPT_TAILSCALE="y" ;;
+            --no-tailscale) OPT_TAILSCALE="n" ;;
+            --tailscale-auth-key-file)
+                if [ "$#" -lt 1 ]; then err cli_missing_arg "$_arg"; exit 2; fi
+                OPT_TAILSCALE_AUTH_KEY_FILE="$1"; shift
+                ;;
+            --tailscale-auth-key-file=*) OPT_TAILSCALE_AUTH_KEY_FILE="${_arg#*=}" ;;
+            --tailscale-login-server)
+                if [ "$#" -lt 1 ]; then err cli_missing_arg "$_arg"; exit 2; fi
+                OPT_TAILSCALE_LOGIN="$1"; shift
+                ;;
+            --tailscale-login-server=*) OPT_TAILSCALE_LOGIN="${_arg#*=}" ;;
+            --zerotier) OPT_ZEROTIER="y" ;;
+            --no-zerotier) OPT_ZEROTIER="n" ;;
+            --zerotier-network)
+                if [ "$#" -lt 1 ]; then err cli_missing_arg "$_arg"; exit 2; fi
+                OPT_ZEROTIER_NETWORK="$1"; shift
+                ;;
+            --zerotier-network=*) OPT_ZEROTIER_NETWORK="${_arg#*=}" ;;
+            --zerotier-network-file)
+                if [ "$#" -lt 1 ]; then err cli_missing_arg "$_arg"; exit 2; fi
+                OPT_ZEROTIER_NETWORK_FILE="$1"; shift
+                ;;
+            --zerotier-network-file=*) OPT_ZEROTIER_NETWORK_FILE="${_arg#*=}" ;;
             --skip-upgrade) SKIP_UPGRADE=1 ;;
             --auto-updates) OPT_AUTO_UPDATES="y" ;;
             --no-auto-updates) OPT_AUTO_UPDATES="n" ;;
@@ -2017,6 +2301,14 @@ write_rollback_meta() {
         printf 'SSH_SERVICE=%q\n' "$SSH_SERVICE"
         printf 'SSH_SERVICE_WAS_ENABLED=%q\n' "$SSH_SERVICE_WAS_ENABLED"
         printf 'SSH_RESTARTED=%q\n' "$SSH_RESTARTED"
+        printf 'CLOUDFLARED_FILES_CREATED=%q\n' "$CLOUDFLARED_FILES_CREATED"
+        printf 'CLOUDFLARED_SERVICE_CREATED=%q\n' "$CLOUDFLARED_SERVICE_CREATED"
+        printf 'TAILSCALE_FILES_CREATED=%q\n' "$TAILSCALE_FILES_CREATED"
+        printf 'TAILSCALE_NEW=%q\n' "$TAILSCALE_NEW"
+        printf 'ZEROTIER_FILES_CREATED=%q\n' "$ZEROTIER_FILES_CREATED"
+        printf 'ZEROTIER_NEW=%q\n' "$ZEROTIER_NEW"
+        printf 'ZEROTIER_JOINED=%q\n' "$ZEROTIER_JOINED"
+        printf 'ZEROTIER_NETWORK_ID=%q\n' "$ZEROTIER_NETWORK_ID"
     } > "$_mf" 2>/dev/null || true
     chmod 600 "$_mf" 2>/dev/null || true
     sync "$_mf" 2>/dev/null || true
@@ -2117,12 +2409,15 @@ preflight_checks() {
 }
 
 run_dry_run() {
-    local _key_count="${#PUBKEY_LIST[@]}" _user _2fa _nb _auto _sys _port _i _title
+    local _key_count="${#PUBKEY_LIST[@]}" _user _2fa _nb _auto _sys _cf _ts _zt _port _i _title
     _user="${OPT_USER:-userssh}"
     _2fa="${OPT_2FA:-y}"
     _nb="${OPT_NETBIRD:-n}"
     _auto="${OPT_AUTO_UPDATES:-n}"
     _sys="${OPT_SYSCTL:-n}"
+    _cf="${OPT_CLOUDFLARE:-n}"
+    _ts="${OPT_TAILSCALE:-n}"
+    _zt="${OPT_ZEROTIER:-n}"
     [ -n "${PUBKEY:-}" ] && _key_count=$((_key_count + 1))
     if ! [[ "$_user" =~ ^[a-zA-Z_][a-zA-Z0-9_-]{0,31}$ ]] || [ "$_user" = "root" ]; then
         err err_invalid_login "$_user"
@@ -2146,6 +2441,9 @@ run_dry_run() {
     kv label_ssh_port "$_port"
     kv sum_2fa_label "$_2fa"
     kv sum_netbird "$_nb"
+    kv sum_cloudflare "$_cf"
+    kv sum_tailscale "$_ts"
+    kv sum_zerotier "$_zt"
     kv step14 "$_auto"
     kv step15 "$_sys"
     if [ "$_key_count" -gt 0 ]; then
@@ -2426,17 +2724,60 @@ totp_from_ga_file() {
     printf '%06d' "$_code"
 }
 
+# Токен Cloudflare Tunnel — base64(JSON) с полями a (account), t (tunnel id), s (secret)
+cloudflare_token_valid() {
+    local _tok="$1" _b64 _json
+    [ -n "$_tok" ] || return 1
+    case "$_tok" in
+        *[!A-Za-z0-9+/=_-]*) return 1 ;;
+    esac
+    _b64="$(printf '%s' "$_tok" | tr '_-' '/+')"
+    while [ $(( ${#_b64} % 4 )) -ne 0 ]; do
+        _b64="${_b64}="
+    done
+    _json="$(printf '%s' "$_b64" | base64 -d 2>/dev/null || true)"
+    case "$_json" in
+        *'"a"'*'"t"'*'"s"'*) return 0 ;;
+    esac
+    return 1
+}
+
+tailscale_authkey_valid() {
+    local _k="$1"
+    [ -n "$_k" ] || return 1
+    case "$_k" in
+        *[!A-Za-z0-9_.-]*) return 1 ;;
+    esac
+    [ "${#_k}" -ge 10 ]
+}
+
+tailscale_login_valid() {
+    case "$1" in
+        http://*|https://*) return 0 ;;
+    esac
+    return 1
+}
+
+zerotier_network_valid() {
+    [[ "$1" =~ ^[0-9a-fA-F]{16}$ ]]
+}
+
 json_escape() {
     printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g' | tr '\n' ' '
 }
 
 write_report() {
-    local _tmp _ok2fa=false _conf2fa=false _upd=false _sys=false _nb=false
+    local _tmp _ok2fa=false _conf2fa=false _upd=false _sys=false _nb=false _cf=false _ts=false _zt=false _tsc=false _ztj=false
     [ "$ENABLE_2FA" = "y" ] && _ok2fa=true
     [ "$TFA_OK" = 1 ] && _conf2fa=true
     [ "$UPDATES_ENABLED" = 1 ] && _upd=true
     [ "$SYSCTL_ENABLED" = 1 ] && _sys=true
     [ "$ENABLE_NETBIRD" = "y" ] && _nb=true
+    [ "$ENABLE_CLOUDFLARE" = "y" ] && [ "$CLOUDFLARE_INSTALLED" = 1 ] && _cf=true
+    [ "$ENABLE_TAILSCALE" = "y" ] && [ "$TAILSCALE_INSTALLED" = 1 ] && _ts=true
+    [ "$ENABLE_ZEROTIER" = "y" ] && [ "$ZEROTIER_INSTALLED" = 1 ] && _zt=true
+    [ "$TAILSCALE_CONNECTED" = 1 ] && _tsc=true
+    [ "$ZEROTIER_JOINED" = 1 ] && _ztj=true
     _tmp="$( (umask 077; mktemp /root/.dss-report.XXXXXX) 2>/dev/null || true )"
     [ -z "$_tmp" ] && return 0
     cat > "$_tmp" << EOF
@@ -2449,6 +2790,11 @@ write_report() {
   "2fa_requested": $_ok2fa,
   "2fa_configured": $_conf2fa,
   "netbird": $_nb,
+  "cloudflare_tunnel": $_cf,
+  "tailscale": $_ts,
+  "tailscale_connected": $_tsc,
+  "zerotier": $_zt,
+  "zerotier_joined": $_ztj,
   "firewall": "$(json_escape "${FIREWALL:-none}")",
   "auto_updates": $_upd,
   "sysctl_hardening": $_sys,
@@ -2916,6 +3262,112 @@ else
         y|yes|д|да|是|好) SYSCTL_ENABLED=1 ;;
         *) SYSCTL_ENABLED=0 ;;
     esac
+fi
+
+if [ -n "$OPT_CLOUDFLARE" ]; then
+    ENABLE_CLOUDFLARE="$OPT_CLOUDFLARE"
+else
+    prompt prompt_cloudflare
+    ask INPUT_CLOUDFLARE
+    case "${INPUT_CLOUDFLARE,,}" in
+        y|yes|д|да|是|好) ENABLE_CLOUDFLARE="y" ;;
+        *) ENABLE_CLOUDFLARE="n" ;;
+    esac
+fi
+if [ "$ENABLE_CLOUDFLARE" = "y" ]; then
+    if [ -n "$OPT_CLOUDFLARE_TOKEN_FILE" ]; then
+        if [ -r "$OPT_CLOUDFLARE_TOKEN_FILE" ]; then
+            CLOUDFLARE_TUNNEL_TOKEN="$(tr -d '\r\n ' < "$OPT_CLOUDFLARE_TOKEN_FILE" 2>/dev/null || true)"
+            ok cf_token_loaded_file "$OPT_CLOUDFLARE_TOKEN_FILE"
+        else
+            err cf_token_file_missing "$OPT_CLOUDFLARE_TOKEN_FILE"
+            exit 1
+        fi
+    elif [ -z "$CLOUDFLARE_TUNNEL_TOKEN" ] && [ "$ASSUME_YES" != 1 ]; then
+        prompt prompt_cloudflare_token
+        ask_secret CLOUDFLARE_TUNNEL_TOKEN
+        CLOUDFLARE_TUNNEL_TOKEN="${CLOUDFLARE_TUNNEL_TOKEN// /}"
+    fi
+    if [ -n "$CLOUDFLARE_TUNNEL_TOKEN" ] && ! cloudflare_token_valid "$CLOUDFLARE_TUNNEL_TOKEN"; then
+        err cf_token_invalid
+        exit 1
+    fi
+fi
+
+if [ -n "$OPT_TAILSCALE" ]; then
+    ENABLE_TAILSCALE="$OPT_TAILSCALE"
+else
+    prompt prompt_tailscale
+    ask INPUT_TAILSCALE
+    case "${INPUT_TAILSCALE,,}" in
+        y|yes|д|да|是|好) ENABLE_TAILSCALE="y" ;;
+        *) ENABLE_TAILSCALE="n" ;;
+    esac
+fi
+if [ "$ENABLE_TAILSCALE" = "y" ]; then
+    if [ -n "$OPT_TAILSCALE_AUTH_KEY_FILE" ]; then
+        if [ -r "$OPT_TAILSCALE_AUTH_KEY_FILE" ]; then
+            TAILSCALE_AUTH_KEY="$(tr -d '\r\n ' < "$OPT_TAILSCALE_AUTH_KEY_FILE" 2>/dev/null || true)"
+            ok ts_authkey_loaded_file "$OPT_TAILSCALE_AUTH_KEY_FILE"
+        else
+            err ts_authkey_file_missing "$OPT_TAILSCALE_AUTH_KEY_FILE"
+            exit 1
+        fi
+    elif [ -z "$TAILSCALE_AUTH_KEY" ] && [ "$ASSUME_YES" != 1 ]; then
+        prompt prompt_tailscale_authkey
+        ask_secret TAILSCALE_AUTH_KEY
+        TAILSCALE_AUTH_KEY="${TAILSCALE_AUTH_KEY// /}"
+    fi
+    if [ -n "$TAILSCALE_AUTH_KEY" ] && ! tailscale_authkey_valid "$TAILSCALE_AUTH_KEY"; then
+        err ts_authkey_invalid
+        exit 1
+    fi
+    TAILSCALE_LOGIN_SERVER="${OPT_TAILSCALE_LOGIN:-}"
+    if [ -z "$TAILSCALE_LOGIN_SERVER" ] && [ "$ASSUME_YES" != 1 ]; then
+        prompt prompt_tailscale_login
+        ask TAILSCALE_LOGIN_SERVER
+        TAILSCALE_LOGIN_SERVER="${TAILSCALE_LOGIN_SERVER// /}"
+    fi
+    if [ -n "$TAILSCALE_LOGIN_SERVER" ] && ! tailscale_login_valid "$TAILSCALE_LOGIN_SERVER"; then
+        err ts_login_invalid "$TAILSCALE_LOGIN_SERVER"
+        exit 1
+    fi
+fi
+
+if [ -n "$OPT_ZEROTIER" ]; then
+    ENABLE_ZEROTIER="$OPT_ZEROTIER"
+else
+    prompt prompt_zerotier
+    ask INPUT_ZEROTIER
+    case "${INPUT_ZEROTIER,,}" in
+        y|yes|д|да|是|好) ENABLE_ZEROTIER="y" ;;
+        *) ENABLE_ZEROTIER="n" ;;
+    esac
+fi
+if [ "$ENABLE_ZEROTIER" = "y" ]; then
+    if [ -n "$OPT_ZEROTIER_NETWORK_FILE" ]; then
+        if [ -r "$OPT_ZEROTIER_NETWORK_FILE" ]; then
+            ZEROTIER_NETWORK_ID="$(tr -d '\r\n ' < "$OPT_ZEROTIER_NETWORK_FILE" 2>/dev/null || true)"
+            ok zt_network_loaded_file "$OPT_ZEROTIER_NETWORK_FILE"
+        else
+            err zt_network_file_missing "$OPT_ZEROTIER_NETWORK_FILE"
+            exit 1
+        fi
+    elif [ -n "$OPT_ZEROTIER_NETWORK" ]; then
+        ZEROTIER_NETWORK_ID="$OPT_ZEROTIER_NETWORK"
+    elif [ -z "$ZEROTIER_NETWORK_ID" ] && [ "$ASSUME_YES" != 1 ]; then
+        prompt prompt_zerotier_network
+        ask_secret ZEROTIER_NETWORK_ID
+        ZEROTIER_NETWORK_ID="${ZEROTIER_NETWORK_ID// /}"
+    fi
+    if [ -n "$ZEROTIER_NETWORK_ID" ] && ! zerotier_network_valid "$ZEROTIER_NETWORK_ID"; then
+        err zt_network_invalid
+        exit 1
+    fi
+fi
+
+if [ "$ENABLE_NETBIRD" = "y" ] || [ "$ENABLE_TAILSCALE" = "y" ] || [ "$ENABLE_ZEROTIER" = "y" ] || [ "$ENABLE_CLOUDFLARE" = "y" ]; then
+    warn vpn_dns_warn
 fi
 
 # --keep-port: взять сохранённый порт из /etc/dss.conf
@@ -4043,6 +4495,409 @@ SYSEOF
 fi
 
 # =============================================================================
+# Шаг 16: Cloudflare Tunnel (опционально)
+# =============================================================================
+step 16 step16
+if [ "$ENABLE_CLOUDFLARE" != "y" ]; then
+    info cf_disabled
+else
+    if ! command -v cloudflared >/dev/null 2>&1; then
+        info cf_downloading
+        _cf_tmp="$(mktemp)"
+        if command -v apt-get >/dev/null 2>&1; then
+            mkdir -p /usr/share/keyrings
+            _cf_key="/usr/share/keyrings/cloudflare-main.gpg"
+            _cf_list="/etc/apt/sources.list.d/cloudflared.list"
+            _cf_key_ok=0
+            if curl -fsSL https://pkg.cloudflare.com/cloudflare-main.gpg -o "$_cf_tmp" && [ -s "$_cf_tmp" ]; then
+                case "$(od -An -tx1 -N1 "$_cf_tmp" 2>/dev/null | tr -d ' \n')" in
+                    99|c6) _cf_key_ok=1 ;;
+                esac
+                if grep -q "BEGIN PGP PUBLIC KEY BLOCK" "$_cf_tmp" 2>/dev/null; then
+                    _cf_key_ok=1
+                fi
+            fi
+            if [ "$_cf_key_ok" = 1 ]; then
+                if [ -f "$_cf_key" ]; then
+                    backup_file "$_cf_key"
+                else
+                    CLOUDFLARED_FILES_CREATED="${CLOUDFLARED_FILES_CREATED:+$CLOUDFLARED_FILES_CREATED }$_cf_key"
+                fi
+                install -m 0644 "$_cf_tmp" "$_cf_key"
+                if [ -f "$_cf_list" ]; then
+                    backup_file "$_cf_list"
+                else
+                    CLOUDFLARED_FILES_CREATED="${CLOUDFLARED_FILES_CREATED:+$CLOUDFLARED_FILES_CREATED }$_cf_list"
+                fi
+                echo 'deb [signed-by=/usr/share/keyrings/cloudflare-main.gpg] https://pkg.cloudflare.com/cloudflared any main' > "$_cf_list"
+                APT_UPDATED=0
+                info cf_installing
+                pkg_install cloudflared >/dev/null 2>&1 || true
+            else
+                warn cf_repo_failed
+            fi
+        elif command -v dnf >/dev/null 2>&1 || command -v yum >/dev/null 2>&1; then
+            _cf_repo="/etc/yum.repos.d/cloudflared.repo"
+            if curl -fsSL https://pkg.cloudflare.com/cloudflared.repo -o "$_cf_tmp" \
+                && grep -q '\[cloudflared\]' "$_cf_tmp"; then
+                if [ -f "$_cf_repo" ]; then
+                    backup_file "$_cf_repo"
+                else
+                    CLOUDFLARED_FILES_CREATED="${CLOUDFLARED_FILES_CREATED:+$CLOUDFLARED_FILES_CREATED }$_cf_repo"
+                fi
+                install -m 0644 "$_cf_tmp" "$_cf_repo"
+                info cf_installing
+                pkg_install cloudflared >/dev/null 2>&1 || true
+            else
+                warn cf_repo_failed
+            fi
+        fi
+        rm -f "$_cf_tmp"
+    fi
+    if ! command -v cloudflared >/dev/null 2>&1; then
+        warn cf_install_failed
+    else
+        CLOUDFLARE_INSTALLED=1
+        ok cf_installed "$(cloudflared --version 2>/dev/null | head -n 1 || echo ok)"
+        if [ -z "$CLOUDFLARE_TUNNEL_TOKEN" ]; then
+            info cf_no_token
+        else
+            if ! getent group cloudflared >/dev/null 2>&1; then
+                groupadd --system cloudflared >/dev/null 2>&1 || true
+            fi
+            if ! id -u cloudflared >/dev/null 2>&1; then
+                useradd --system --gid cloudflared --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin cloudflared >/dev/null 2>&1 || true
+            fi
+            mkdir -p /etc/cloudflared
+            chown root:cloudflared /etc/cloudflared 2>/dev/null || true
+            chmod 750 /etc/cloudflared 2>/dev/null || true
+            _cf_token_file="/etc/cloudflared/token"
+            if [ -f "$_cf_token_file" ]; then
+                backup_file "$_cf_token_file"
+            else
+                CLOUDFLARED_FILES_CREATED="${CLOUDFLARED_FILES_CREATED:+$CLOUDFLARED_FILES_CREATED }$_cf_token_file"
+            fi
+            ( umask 027; printf '%s\n' "$CLOUDFLARE_TUNNEL_TOKEN" > "$_cf_token_file" )
+            chown root:cloudflared "$_cf_token_file" 2>/dev/null || true
+            chmod 640 "$_cf_token_file" 2>/dev/null || true
+            _cf_unit="/etc/systemd/system/cloudflared.service"
+            if [ -f "$_cf_unit" ]; then
+                backup_file "$_cf_unit"
+            else
+                CLOUDFLARED_FILES_CREATED="${CLOUDFLARED_FILES_CREATED:+$CLOUDFLARED_FILES_CREATED }$_cf_unit"
+            fi
+            _cf_bin="$(command -v cloudflared)"
+            cat > "$_cf_unit" << EOF
+[Unit]
+Description=Cloudflare Tunnel (cloudflared)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=cloudflared
+Group=cloudflared
+ExecStart=$_cf_bin --no-autoupdate tunnel run --token-file /etc/cloudflared/token
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target
+EOF
+            CLOUDFLARED_SERVICE_CREATED=1
+            systemctl daemon-reload >/dev/null 2>&1 || true
+            systemctl enable --now cloudflared.service >/dev/null 2>&1 || true
+            ok cf_configured
+            sleep 2
+            if systemctl is-active --quiet cloudflared; then
+                ok cf_running
+            else
+                warn cf_not_running
+            fi
+        fi
+    fi
+fi
+
+# =============================================================================
+# Шаг 17: Tailscale / Headscale (опционально)
+# =============================================================================
+step 17 step17
+if [ "$ENABLE_TAILSCALE" != "y" ]; then
+    info ts_disabled
+else
+    if ! command -v tailscale >/dev/null 2>&1; then
+        TAILSCALE_NEW=1
+        info ts_preparing_repo
+        _ts_os_id=""
+        _ts_codename=""
+        _ts_ver=""
+        if [ -r /etc/os-release ]; then
+            # shellcheck disable=SC1091
+            . /etc/os-release
+            _ts_os_id="${ID:-}"
+            _ts_codename="${VERSION_CODENAME:-}"
+            _ts_ver="${VERSION_ID:-}"
+        fi
+        _ts_tmp="$(mktemp)"
+        _ts_repo_ok=0
+        if command -v apt-get >/dev/null 2>&1; then
+            if [ "$_ts_os_id" = "ubuntu" ] || [ "$_ts_os_id" = "debian" ]; then
+                _ts_base="https://pkgs.tailscale.com/stable/${_ts_os_id}/${_ts_codename}"
+                _ts_key="/usr/share/keyrings/tailscale-archive-keyring.gpg"
+                _ts_list="/etc/apt/sources.list.d/tailscale.list"
+                _ts_key_ok=0
+                if [ -n "$_ts_codename" ] && curl -fsSL "${_ts_base}.noarmor.gpg" -o "$_ts_tmp" && [ -s "$_ts_tmp" ]; then
+                    case "$(od -An -tx1 -N1 "$_ts_tmp" 2>/dev/null | tr -d ' \n')" in
+                        99|c6) _ts_key_ok=1 ;;
+                    esac
+                    if grep -q "BEGIN PGP PUBLIC KEY BLOCK" "$_ts_tmp" 2>/dev/null; then
+                        _ts_key_ok=1
+                    fi
+                fi
+                if [ "$_ts_key_ok" = 1 ]; then
+                    mkdir -p /usr/share/keyrings
+                    if [ -f "$_ts_key" ]; then
+                        backup_file "$_ts_key"
+                    else
+                        TAILSCALE_FILES_CREATED="${TAILSCALE_FILES_CREATED:+$TAILSCALE_FILES_CREATED }$_ts_key"
+                    fi
+                    install -m 0644 "$_ts_tmp" "$_ts_key"
+                    if [ -f "$_ts_list" ]; then
+                        backup_file "$_ts_list"
+                    else
+                        TAILSCALE_FILES_CREATED="${TAILSCALE_FILES_CREATED:+$TAILSCALE_FILES_CREATED }$_ts_list"
+                    fi
+                    printf 'deb [signed-by=%s] https://pkgs.tailscale.com/stable/%s %s main\n' "$_ts_key" "$_ts_os_id" "$_ts_codename" > "$_ts_list"
+                    APT_UPDATED=0
+                    _ts_repo_ok=1
+                fi
+            fi
+        elif command -v dnf >/dev/null 2>&1 || command -v yum >/dev/null 2>&1; then
+            _ts_repo="/etc/yum.repos.d/tailscale.repo"
+            _ts_repo_url=""
+            case "$_ts_os_id" in
+                fedora) _ts_repo_url="https://pkgs.tailscale.com/stable/fedora/tailscale.repo" ;;
+                rhel|centos|rocky|almalinux|ol)
+                    _ts_major="${_ts_ver%%.*}"
+                    _ts_repo_url="https://pkgs.tailscale.com/stable/rhel/${_ts_major}/tailscale.repo"
+                    ;;
+            esac
+            if [ -n "$_ts_repo_url" ] && curl -fsSL "$_ts_repo_url" -o "$_ts_tmp" && grep -q '\[tailscale-stable\]' "$_ts_tmp"; then
+                if [ -f "$_ts_repo" ]; then
+                    backup_file "$_ts_repo"
+                else
+                    TAILSCALE_FILES_CREATED="${TAILSCALE_FILES_CREATED:+$TAILSCALE_FILES_CREATED }$_ts_repo"
+                fi
+                install -m 0644 "$_ts_tmp" "$_ts_repo"
+                _ts_repo_ok=1
+            fi
+        fi
+        rm -f "$_ts_tmp"
+        if [ "$_ts_repo_ok" = 1 ]; then
+            info ts_installing
+            pkg_install tailscale >/dev/null 2>&1 || true
+        else
+            warn ts_repo_failed
+        fi
+    fi
+    if ! command -v tailscale >/dev/null 2>&1; then
+        warn ts_install_failed
+    else
+        TAILSCALE_INSTALLED=1
+        ok ts_installed "$(tailscale version 2>/dev/null | head -n 1 || echo ok)"
+        if systemctl cat tailscaled.service >/dev/null 2>&1; then
+            systemctl enable --now tailscaled >/dev/null 2>&1 || true
+        fi
+        if systemctl is-active --quiet tailscaled 2>/dev/null; then
+            ok ts_service_running
+        else
+            warn ts_service_not_running
+        fi
+        if [ -z "$TAILSCALE_AUTH_KEY" ]; then
+            info ts_no_key
+        else
+            TS_KEY_TMP="$( (umask 077; mktemp /root/.dss-ts-key.XXXXXX) 2>/dev/null || true )"
+            if [ -n "$TS_KEY_TMP" ]; then
+                printf '%s' "$TAILSCALE_AUTH_KEY" > "$TS_KEY_TMP"
+                chmod 600 "$TS_KEY_TMP" 2>/dev/null || true
+                _ts_up_ok=0
+                _ts_up_args=(up "--auth-key=file:${TS_KEY_TMP}")
+                if [ -n "$TAILSCALE_LOGIN_SERVER" ]; then
+                    _ts_up_args+=("--login-server" "$TAILSCALE_LOGIN_SERVER")
+                fi
+                if command -v timeout >/dev/null 2>&1; then
+                    if timeout 60 tailscale "${_ts_up_args[@]}"; then
+                        _ts_up_ok=1
+                    fi
+                else
+                    if tailscale "${_ts_up_args[@]}"; then
+                        _ts_up_ok=1
+                    fi
+                fi
+                rm -f "$TS_KEY_TMP"
+                TS_KEY_TMP=""
+                if [ "$_ts_up_ok" = 1 ]; then
+                    TAILSCALE_CONNECTED=1
+                    ok ts_connected
+                else
+                    warn ts_up_failed
+                fi
+            else
+                warn ts_up_failed
+            fi
+        fi
+    fi
+fi
+
+# =============================================================================
+# Шаг 18: ZeroTier (опционально)
+# =============================================================================
+step 18 step18
+if [ "$ENABLE_ZEROTIER" != "y" ]; then
+    info zt_disabled
+else
+    if ! command -v zerotier-cli >/dev/null 2>&1 && ! command -v zerotier-one >/dev/null 2>&1; then
+        ZEROTIER_NEW=1
+        info zt_preparing_repo
+        _zt_os_id=""
+        _zt_codename=""
+        _zt_ver=""
+        if [ -r /etc/os-release ]; then
+            # shellcheck disable=SC1091
+            . /etc/os-release
+            _zt_os_id="${ID:-}"
+            _zt_codename="${VERSION_CODENAME:-}"
+            _zt_ver="${VERSION_ID:-}"
+        fi
+        _zt_tmp="$(mktemp)"
+        _zt_repo_ok=0
+        if command -v apt-get >/dev/null 2>&1; then
+            if [ "$_zt_os_id" = "ubuntu" ] || [ "$_zt_os_id" = "debian" ]; then
+                _zt_key="/usr/share/keyrings/zerotier-debian-package-key.gpg"
+                _zt_list="/etc/apt/sources.list.d/zerotier.list"
+                _zt_key_ok=0
+                if [ -n "$_zt_codename" ] && curl -fsSL "https://download.zerotier.com/contact%40zerotier.com.gpg" -o "$_zt_tmp" && [ -s "$_zt_tmp" ]; then
+                    case "$(od -An -tx1 -N1 "$_zt_tmp" 2>/dev/null | tr -d ' \n')" in
+                        99|c6) _zt_key_ok=1 ;;
+                    esac
+                    if grep -q "BEGIN PGP PUBLIC KEY BLOCK" "$_zt_tmp" 2>/dev/null; then
+                        _zt_key_ok=1
+                    fi
+                fi
+                if [ "$_zt_key_ok" = 1 ]; then
+                    # Ключ ZeroTier отдаётся в ASCII-armored виде; apt нужен бинарный keyring
+                    if ! command -v gpg >/dev/null 2>&1; then
+                        pkg_install gnupg >/dev/null 2>&1 || pkg_install gpg >/dev/null 2>&1 || true
+                    fi
+                    _zt_bin="$(mktemp)"
+                    if command -v gpg >/dev/null 2>&1; then
+                        gpg --dearmor < "$_zt_tmp" > "$_zt_bin" 2>/dev/null || true
+                    fi
+                    if [ ! -s "$_zt_bin" ]; then
+                        cp "$_zt_tmp" "$_zt_bin"
+                    fi
+                    _zt_magic="$(od -An -tx1 -N1 "$_zt_bin" 2>/dev/null | tr -d ' \n')"
+                    if [ "$_zt_magic" = "99" ] || [ "$_zt_magic" = "c6" ]; then
+                        mkdir -p /usr/share/keyrings
+                        if [ -f "$_zt_key" ]; then
+                            backup_file "$_zt_key"
+                        else
+                            ZEROTIER_FILES_CREATED="${ZEROTIER_FILES_CREATED:+$ZEROTIER_FILES_CREATED }$_zt_key"
+                        fi
+                        install -m 0644 "$_zt_bin" "$_zt_key"
+                        if [ -f "$_zt_list" ]; then
+                            backup_file "$_zt_list"
+                        else
+                            ZEROTIER_FILES_CREATED="${ZEROTIER_FILES_CREATED:+$ZEROTIER_FILES_CREATED }$_zt_list"
+                        fi
+                        printf 'deb [signed-by=%s] https://download.zerotier.com/debian/%s %s main\n' "$_zt_key" "$_zt_codename" "$_zt_codename" > "$_zt_list"
+                        APT_UPDATED=0
+                        _zt_repo_ok=1
+                    fi
+                    rm -f "$_zt_bin"
+                fi
+            fi
+        elif command -v dnf >/dev/null 2>&1 || command -v yum >/dev/null 2>&1; then
+            _zt_base=""
+            case "$_zt_os_id" in
+                fedora) _zt_base="https://download.zerotier.com/redhat/fc/${_zt_ver}" ;;
+                rhel|centos|rocky|almalinux|ol)
+                    _zt_major="${_zt_ver%%.*}"
+                    _zt_base="https://download.zerotier.com/redhat/el/${_zt_major}"
+                    ;;
+            esac
+            if [ -n "$_zt_base" ] && curl -fsSL "https://download.zerotier.com/contact%40zerotier.com.gpg" -o "$_zt_tmp" && [ -s "$_zt_tmp" ]; then
+                _zt_gpg="/etc/pki/rpm-gpg/RPM-GPG-KEY-zerotier"
+                _zt_repo="/etc/yum.repos.d/zerotier.repo"
+                mkdir -p /etc/pki/rpm-gpg
+                if [ -f "$_zt_gpg" ]; then
+                    backup_file "$_zt_gpg"
+                else
+                    ZEROTIER_FILES_CREATED="${ZEROTIER_FILES_CREATED:+$ZEROTIER_FILES_CREATED }$_zt_gpg"
+                fi
+                install -m 0644 "$_zt_tmp" "$_zt_gpg"
+                rpm --import "$_zt_gpg" >/dev/null 2>&1 || true
+                if [ -f "$_zt_repo" ]; then
+                    backup_file "$_zt_repo"
+                else
+                    ZEROTIER_FILES_CREATED="${ZEROTIER_FILES_CREATED:+$ZEROTIER_FILES_CREATED }$_zt_repo"
+                fi
+                cat > "$_zt_repo" << EOF
+[zerotier]
+name=ZeroTier
+baseurl=${_zt_base}
+enabled=1
+gpgcheck=1
+gpgkey=file://${_zt_gpg}
+EOF
+                _zt_repo_ok=1
+            fi
+        fi
+        rm -f "$_zt_tmp"
+        if [ "$_zt_repo_ok" = 1 ]; then
+            info zt_installing
+            pkg_install zerotier-one >/dev/null 2>&1 || true
+        else
+            warn zt_repo_failed
+        fi
+    fi
+    if ! command -v zerotier-cli >/dev/null 2>&1; then
+        warn zt_install_failed
+    else
+        ZEROTIER_INSTALLED=1
+        if systemctl cat zerotier-one.service >/dev/null 2>&1; then
+            systemctl enable --now zerotier-one >/dev/null 2>&1 || true
+        fi
+        sleep 2
+        ok zt_installed "$(zerotier-cli info 2>/dev/null | head -n 1 || echo ok)"
+        if systemctl is-active --quiet zerotier-one 2>/dev/null; then
+            ok zt_service_running
+        else
+            warn zt_service_not_running
+        fi
+        if [ -z "$ZEROTIER_NETWORK_ID" ]; then
+            info zt_no_network
+        else
+            if zerotier-cli join "$ZEROTIER_NETWORK_ID" >/dev/null 2>&1; then
+                ZEROTIER_JOINED=1
+                ok zt_joined "$ZEROTIER_NETWORK_ID"
+            else
+                warn zt_join_failed "$ZEROTIER_NETWORK_ID"
+            fi
+        fi
+    fi
+fi
+
+# =============================================================================
 # Итог
 # =============================================================================
 write_rollback_meta
@@ -4073,6 +4928,33 @@ if [ "$ENABLE_NETBIRD" = "y" ]; then
     if [ -z "$NETBIRD_SETUP_KEY" ]; then note sum_run_netbird; fi
 else
     kv sum_netbird "$(t sum_no)"
+fi
+if [ "$ENABLE_CLOUDFLARE" = "y" ]; then
+    if [ "$CLOUDFLARE_INSTALLED" = 1 ]; then
+        kv sum_cloudflare "$(t sum_installed)"
+    else
+        kv sum_cloudflare "$(t status_error)"
+    fi
+else
+    kv sum_cloudflare "$(t sum_no)"
+fi
+if [ "$ENABLE_TAILSCALE" = "y" ]; then
+    if [ "$TAILSCALE_INSTALLED" = 1 ]; then
+        kv sum_tailscale "$(t sum_installed)"
+    else
+        kv sum_tailscale "$(t status_error)"
+    fi
+else
+    kv sum_tailscale "$(t sum_no)"
+fi
+if [ "$ENABLE_ZEROTIER" = "y" ]; then
+    if [ "$ZEROTIER_INSTALLED" = 1 ]; then
+        kv sum_zerotier "$(t sum_installed)"
+    else
+        kv sum_zerotier "$(t status_error)"
+    fi
+else
+    kv sum_zerotier "$(t sum_no)"
 fi
 kv sum_os_update "$(t "status_$UPGRADE_STATUS")"
 if [ "$NEED_REBOOT" = 1 ]; then

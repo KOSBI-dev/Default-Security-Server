@@ -1,14 +1,14 @@
 # Default Security Server (`dss.sh`)
 
-![version](https://img.shields.io/badge/version-v7.0.0-2ea44f)
+![version](https://img.shields.io/badge/version-v7.2.0-2ea44f)
 ![languages](https://img.shields.io/badge/languages-ru%20%7C%20en%20%7C%20zh-blue)
 ![shell](https://img.shields.io/badge/shell-bash-4eaa25?logo=gnubash&logoColor=white)
 
 Bash script for initial security hardening of a Linux server: system update,
 dedicated user, SSH keys, random SSH port, 2FA, firewall, fail2ban and optional
-NetBird. Includes automatic end-to-end access verification (SSH, 2FA, sudo, root),
-logging, JSON report, dry-run mode, full rollback and optional security updates /
-sysctl hardening.
+NetBird / Cloudflare Tunnel (`cloudflared`) / Tailscale & Headscale / ZeroTier. Includes automatic end-to-end access
+verification (SSH, 2FA, sudo, root), logging, JSON report, dry-run mode, full
+rollback and optional security updates / sysctl hardening.
 
 > **Important:** the script modifies system files, users, passwords, SSH, PAM and
 > the firewall. Run it only on the target server, and keep access to your
@@ -63,6 +63,9 @@ Full CLI reference: `bash /tmp/dss.sh --help`.
 | `--port N` | SSH port (1024–65535) |
 | `--key-file PATH` | public SSH key file (can be repeated for multiple keys) |
 | `--no-2fa`, `--netbird`, `--netbird-key KEY`, `--netbird-key-file PATH` | feature toggles |
+| `--cloudflare-tunnel`, `--cloudflare-tunnel-token-file PATH` | optional Cloudflare Tunnel (`cloudflared`); token can also be entered hidden or via `CLOUDFLARE_TUNNEL_TOKEN` |
+| `--tailscale`, `--tailscale-auth-key-file PATH`, `--tailscale-login-server URL` | optional Tailscale or Headscale (auth key via file/hidden input/`TAILSCALE_AUTH_KEY`) |
+| `--zerotier`, `--zerotier-network ID`, `--zerotier-network-file PATH` | optional ZeroTier (network ID via flag/file/hidden input/`ZEROTIER_NETWORK_ID`) |
 | `--skip-upgrade`, `--auto-updates`, `--sysctl-hardening` | update / hardening toggles |
 | `--dry-run`, `--check` | validate environment and show plan without changes |
 | `--save-creds`, `--keep-port`, `--keep-passwords`, `--keep-script` | credentials and idempotency |
@@ -115,6 +118,9 @@ Example: `sudo DSS_LANG=en NEW_SSH_PORT=2222 bash /tmp/dss.sh`
 | 13 | NetBird | optional installation (hidden key input / key file) and connection |
 | 14 | Automatic security updates | optional `unattended-upgrades` / `dnf-automatic` |
 | 15 | Sysctl hardening | optional kernel hardening via `/etc/sysctl.d/99-dss-hardening.conf` |
+| 16 | Cloudflare Tunnel | optional `cloudflared` from Cloudflare repo with GPG, token via hidden input/file, hardened systemd unit |
+| 17 | Tailscale / Headscale | optional Tailscale from official repo with GPG; auth key via file or hidden input, passed as `--auth-key=file:...`; optional `--login-server` for Headscale |
+| 18 | ZeroTier | optional `zerotier-one` from official repo with GPG key; network join via 16-hex network ID from flag/file/hidden input |
 | — | Auto verification | password hash + PAM/PTY checks for sudo and root, loopback SSH login test with temporary key and TOTP; manual new-terminal check is skipped when everything passes |
 | — | Report & rollback | log `/root/dss-<ts>.log`, JSON report `/root/dss-report-<ts>.json`, rollback metadata; `--rollback` restores the latest backup |
 
@@ -137,6 +143,29 @@ Example: `sudo DSS_LANG=en NEW_SSH_PORT=2222 bash /tmp/dss.sh`
   the user, groups, `sudo` and passwords stay new.
 
 ## Changelog
+
+### v7.2.0
+
+- Optional Tailscale / Headscale step 17: `--tailscale`, `--tailscale-auth-key-file`,
+  `--tailscale-login-server`; official Tailscale repo with GPG key (Debian/Ubuntu/RHEL-like),
+  auth key via file/hidden input/`TAILSCALE_AUTH_KEY`, passed as `--auth-key=file:...`
+  (temp file 600, removed after `tailscale up`), `tailscaled` service checks, rollback
+  removes created repo files and disables newly installed service.
+- Optional ZeroTier step 18: `--zerotier`, `--zerotier-network`,
+  `--zerotier-network-file`; official ZeroTier repo with GPG key, network ID validated
+  as 16 hex chars and passed via hidden input/file/flag, `zerotier-cli join`,
+  service checks, rollback leaves network and removes created repo files.
+- VPN/tunnel DNS/routes warning before changes.
+
+### v7.1.0
+
+- Optional Cloudflare Tunnel (`cloudflared`) step 16:
+  `--cloudflare-tunnel`, `--cloudflare-tunnel-token-file PATH`, hidden token
+  prompt or `CLOUDFLARE_TUNNEL_TOKEN` environment variable.
+- Installs `cloudflared` from the official Cloudflare repository with GPG key;
+  token is stored in `/etc/cloudflared/token` (640 root:cloudflared) and passed
+  via `--token-file`; hardened systemd unit runs as dedicated `cloudflared` user;
+  service status is verified and created files/service are cleaned up on rollback.
 
 ### v7.0.0
 
@@ -211,7 +240,7 @@ Example: `sudo DSS_LANG=en NEW_SSH_PORT=2222 bash /tmp/dss.sh`
 
 Bash-скрипт первичной настройки безопасности Linux-сервера: обновление системы,
 отдельный пользователь, SSH-ключи, случайный SSH-порт, 2FA, фаервол, fail2ban и
-опционально NetBird. Включает автопроверку доступа (SSH, 2FA, sudo, root),
+опционально NetBird / Cloudflare Tunnel (`cloudflared`) / Tailscale & Headscale / ZeroTier. Включает автопроверку доступа (SSH, 2FA, sudo, root),
 логирование, JSON-отчёт, `--dry-run`, полный откат и опциональные автообновления /
 sysctl-харденинг. Полный список флагов: `bash /tmp/dss.sh --help`.
 
@@ -296,6 +325,9 @@ curl -fsSL https://raw.githubusercontent.com/KOSBI-dev/Default-Security-Server/m
 | 13 | NetBird | опциональная установка (скрытый ввод/файл ключа) и подключение |
 | 14 | Автообновления | опционально `unattended-upgrades` / `dnf-automatic` |
 | 15 | Sysctl-харденинг | опционально через `/etc/sysctl.d/99-dss-hardening.conf` |
+| 16 | Cloudflare Tunnel | опционально `cloudflared` из репозитория Cloudflare с GPG, токен через скрытый ввод/файл, hardening systemd-юнит |
+| 17 | Tailscale / Headscale | опционально Tailscale из официального репозитория с GPG; auth key через файл/скрытый ввод, передаётся как `--auth-key=file:...`; `--login-server` для Headscale |
+| 18 | ZeroTier | опционально `zerotier-one` из официального репозитория с GPG; подключение по 16-hex ID сети из флага/файла/скрытого ввода |
 | — | Автопроверка | хеши паролей + PAM/PTY для sudo и root, loopback SSH-тест с временным ключом и TOTP; при успехе ручная проверка не нужна |
 | — | Отчёт и откат | лог `/root/dss-<ts>.log`, JSON-отчёт `/root/dss-report-<ts>.json`, `--rollback` по последнему бэкапу |
 
@@ -318,6 +350,16 @@ curl -fsSL https://raw.githubusercontent.com/KOSBI-dev/Default-Security-Server/m
 
 ### Изменения
 
+- **v7.2.0** — опциональные Tailscale/Headscale (шаг 17: `--tailscale`,
+  `--tailscale-auth-key-file`, `--tailscale-login-server`, официальный репозиторий с GPG,
+  ключ через `--auth-key=file:...`, проверка `tailscaled`, откат) и ZeroTier (шаг 18:
+  `--zerotier`, `--zerotier-network`, `--zerotier-network-file`, официальный репозиторий
+  с GPG, `zerotier-cli join`, проверка службы, откат); предупреждение о DNS/маршрутах.
+- **v7.1.0** — опциональный Cloudflare Tunnel (`cloudflared`), шаг 16:
+  `--cloudflare-tunnel`, `--cloudflare-tunnel-token-file`, скрытый ввод токена или
+  `CLOUDFLARE_TUNNEL_TOKEN`; установка из официального репозитория с GPG, токен в
+  `/etc/cloudflared/token` (640 root:cloudflared), systemd-юнит от пользователя
+  `cloudflared` с hardening, проверка службы и очистка при откате.
 - **v7.0.0** — CLI-флаги и `--help`, `--dry-run`/`--check`, логирование без секретов,
   `--save-creds`, JSON-отчёт; fail2ban в `jail.d/99-dss.local` + `recidive`;
   префлайт (порты, фаервол, Docker, диск, сеть, контейнер); `flock` и обработка
@@ -343,7 +385,7 @@ curl -fsSL https://raw.githubusercontent.com/KOSBI-dev/Default-Security-Server/m
 ## Default Security Server (`dss.sh`)
 
 用于 Linux 服务器初始安全加固的 Bash 脚本：系统更新、独立用户、SSH 密钥、随机 SSH
-端口、2FA、防火墙、fail2ban 以及可选的 NetBird。包含自动访问验证（SSH、2FA、sudo、
+端口、2FA、防火墙、fail2ban 以及可选的 NetBird / Cloudflare Tunnel（`cloudflared`）/ Tailscale & Headscale / ZeroTier。包含自动访问验证（SSH、2FA、sudo、
 root）、日志、JSON 报告、`--dry-run`、完整回滚以及可选的自动安全更新 / sysctl 加固。
 完整 CLI 参数见 `bash /tmp/dss.sh --help`。
 
@@ -426,6 +468,9 @@ curl -fsSL https://raw.githubusercontent.com/KOSBI-dev/Default-Security-Server/m
 | 13 | NetBird | 可选安装（隐藏输入/密钥文件）与连接 |
 | 14 | 自动安全更新 | 可选 `unattended-upgrades` / `dnf-automatic` |
 | 15 | Sysctl 加固 | 可选 `/etc/sysctl.d/99-dss-hardening.conf` |
+| 16 | Cloudflare Tunnel | 可选：通过带 GPG 的 Cloudflare 仓库安装 `cloudflared`，令牌通过隐藏输入/文件传入，带加固的 systemd 单元 |
+| 17 | Tailscale / Headscale | 可选：从带 GPG 的官方仓库安装 Tailscale；auth key 通过文件/隐藏输入，以 `--auth-key=file:...` 传入；可用 `--login-server` 连接 Headscale |
+| 18 | ZeroTier | 可选：从带 GPG 的官方仓库安装 `zerotier-one`；通过参数/文件/隐藏输入提供 16 位十六进制网络 ID 并加入网络 |
 | — | 自动验证 | 密码哈希 + PAM/PTY 检查 sudo/root，使用临时密钥和 TOTP 的 loopback SSH 登录测试；成功后无需手动打开新终端 |
 | — | 报告与回滚 | 日志 `/root/dss-<ts>.log`、JSON 报告 `/root/dss-report-<ts>.json`、`--rollback` |
 
@@ -444,6 +489,16 @@ curl -fsSL https://raw.githubusercontent.com/KOSBI-dev/Default-Security-Server/m
 
 ### 更新记录
 
+- **v7.2.0** — 可选 Tailscale/Headscale（第 17 步：`--tailscale`、
+  `--tailscale-auth-key-file`、`--tailscale-login-server`，带 GPG 的官方仓库，
+  `--auth-key=file:...`，检查 `tailscaled`，支持回滚）与 ZeroTier（第 18 步：
+  `--zerotier`、`--zerotier-network`、`--zerotier-network-file`，带 GPG 的官方仓库，
+  `zerotier-cli join`，服务检查，支持回滚）；修改前提示 VPN/Tunnel 可能更改 DNS/路由。
+- **v7.1.0** — 可选 Cloudflare Tunnel（`cloudflared`）第 16 步：
+  `--cloudflare-tunnel`、`--cloudflare-tunnel-token-file`、隐藏输入令牌或
+  `CLOUDFLARE_TUNNEL_TOKEN`；从带 GPG 的官方仓库安装，令牌存于
+  `/etc/cloudflared/token`（640 root:cloudflared），使用专用用户 `cloudflared` 和加固的
+  systemd 单元，检查服务状态并在回滚时清理。
 - **v7.0.0** — CLI 参数与 `--help`、`--dry-run`/`--check`、无密钥日志、`--save-creds`、
   JSON 报告；fail2ban 配置移至 `jail.d/99-dss.local` 并增加 `recidive`；预检查
   （端口、防火墙、Docker、磁盘、网络、容器）；`flock` 与信号处理；2FA 单次验证码输入
