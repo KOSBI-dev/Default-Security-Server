@@ -4,6 +4,9 @@
 # Запуск ТОЛЬКО на целевом Linux-сервере: sudo bash dss.sh
 # Если падает с "command not found" — на сервере выполни: sed -i 's/\r$//' dss.sh
 # Репозиторий: https://github.com/KOSBI-dev/Default-Security-Server
+# v7.2.4:
+#   - configure_input_filter(): русские буквы (и №«») в запросах ask()/
+#     ask_secret() блокируются через Readline-макрос — не вводятся вообще
 # v7.2.3:
 #   - ensure_utf8_locale(): если локаль не UTF-8 (C/POSIX), readline ломал
 #     ввод/удаление кириллицы; скрипт перезапускается с доступной UTF-8 локалью
@@ -202,6 +205,25 @@ ensure_utf8_locale() {
 }
 ensure_utf8_locale "$@"
 
+# Полный запрет ввода русских букв (и других не-ASCII символов русской
+# раскладки) в запросах ask()/ask_secret(): привязываем их к пустой макросе
+# Readline, поэтому символ не попадает в строку вообще. Это обходит баг
+# отрисовки/удаления многобайтовых символов в некоторых терминалах.
+configure_input_filter() {
+    local _probe="ж" _chars _ch _i
+    if [ "${#_probe}" -ne 1 ]; then
+        return 0
+    fi
+    _chars="абвгдеёжзийклмнопрстуфхцчшщъыьэюя"
+    _chars="${_chars}АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ"
+    _chars="${_chars}№«»"
+    for (( _i=0; _i<${#_chars}; _i++ )); do
+        _ch="${_chars:_i:1}"
+        bind "\"${_ch}\": \"\"" 2>/dev/null || true
+    done
+}
+configure_input_filter
+
 set -e
 set -E
 [ -n "${DEBUG:-}" ] && set -x
@@ -209,7 +231,7 @@ set -E
 # =============================================================================
 # Глобальные переменные
 # =============================================================================
-SCRIPT_VERSION="v7.2.3"
+SCRIPT_VERSION="v7.2.4"
 LAST_STEP="Preparation"
 TS="$(date +%Y%m%d%H%M%S)"
 BACKUP_DIR="/root/dss-backup-$TS"
