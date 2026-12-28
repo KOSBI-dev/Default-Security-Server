@@ -4,6 +4,13 @@
 # Запуск ТОЛЬКО на целевом Linux-сервере: sudo bash dss.sh
 # Если падает с "command not found" — на сервере выполни: sed -i 's/\r$//' dss.sh
 # Репозиторий: https://github.com/KOSBI-dev/Default-Security-Server
+# v7.2.2:
+#   - acquire_lock(): убран 'exec 9>"$LOCK_FILE" 2>/dev/null' — редирект stderr
+#     применялся ко всему shell навсегда, readline переставал показывать ввод y/n;
+#     теперь stderr не трогается, введённый текст виден
+#   - единое меню выбора VPN/tunnel (NetBird, Cloudflare Tunnel, Tailscale /
+#     Headscale, ZeroTier): можно выбрать несколько номеров через пробел/запятую
+#     или пропустить Enter; в итоговой строке перечислены выбранные VPN/tunnel
 # v7.2.1:
 #   - ask(): явный перевод строки после read -e, иначе при нажатии Enter
 #     (значения по умолчанию) следующий запрос печатался в той же строке
@@ -166,7 +173,7 @@ set -E
 # =============================================================================
 # Глобальные переменные
 # =============================================================================
-SCRIPT_VERSION="v7.2.1"
+SCRIPT_VERSION="v7.2.2"
 LAST_STEP="Preparation"
 TS="$(date +%Y%m%d%H%M%S)"
 BACKUP_DIR="/root/dss-backup-$TS"
@@ -420,12 +427,11 @@ load_lang() {
         MSG[err_invalid_login]='Недопустимый логин: %s'
         MSG[err_invalid_login_hint]='Разрешены латинские буквы, цифры, _ и -, первый символ — буква или _, до 32 символов.'
         MSG[prompt_2fa]='Включать 2FA (OTP по коду из приложения)? (y/n) [y]: '
-        MSG[prompt_netbird]='Устанавливать NetBird? (y/n) [n]: '
         MSG[prompt_netbird_key]='Setup key NetBird (Enter — только установить, без netbird up): '
         MSG[err_port_range]='NEW_SSH_PORT должен быть числом 1024–65535'
         MSG[err_port_busy]='Порт %s уже занят другим процессом'
         MSG[err_no_free_port]='Не удалось подобрать свободный порт'
-        MSG[summary_selected]='Пользователь: %s, порт SSH: %s, 2FA: %s, NetBird: %s'
+        MSG[summary_selected]='Пользователь: %s, порт SSH: %s, 2FA: %s, VPN/Tunnel: %s'
         MSG[netbird_ports_open]='Для NetBird будут открыты: %s'
         MSG[netbird_ports_note]='(80/tcp, 443/tcp, 3478/udp не открываются; для self-hosted сервера: NETBIRD_OPEN_WEB=1)'
         MSG[root_password_will_change]='Пароль root будет заменён на случайный'
@@ -705,7 +711,6 @@ load_lang() {
         MSG[f2b_nft_fallback]='Использую nftables-allports для fail2ban'
         MSG[f2b_jail_written]='Конфиг fail2ban записан в %s'
         MSG[step16]='Cloudflare Tunnel'
-        MSG[prompt_cloudflare]='Установить Cloudflare Tunnel (cloudflared)? (y/n) [n]: '
         MSG[prompt_cloudflare_token]='Токен Cloudflare Tunnel (Enter — только установить): '
         MSG[cf_disabled]='Cloudflare Tunnel отключён (включается флагом --cloudflare-tunnel)'
         MSG[cf_downloading]='Настраиваю репозиторий Cloudflare...'
@@ -724,10 +729,8 @@ load_lang() {
         MSG[rollback_file_removed]='Удалён созданный файл: %s'
         MSG[step17]='Tailscale / Headscale'
         MSG[step18]='ZeroTier'
-        MSG[prompt_tailscale]='Установить Tailscale (или подключить к Headscale)? (y/n) [n]: '
         MSG[prompt_tailscale_authkey]='Auth key Tailscale (Enter — только установить): '
         MSG[prompt_tailscale_login]='URL control-сервера Headscale (Enter — облако Tailscale): '
-        MSG[prompt_zerotier]='Установить ZeroTier? (y/n) [n]: '
         MSG[prompt_zerotier_network]='ID сети ZeroTier (16 hex-символов, Enter — только установить): '
         MSG[ts_disabled]='Tailscale отключён (включается флагом --tailscale)'
         MSG[ts_preparing_repo]='Настраиваю репозиторий Tailscale...'
@@ -761,6 +764,13 @@ load_lang() {
         MSG[sum_tailscale]='Tailscale'
         MSG[sum_zerotier]='ZeroTier'
         MSG[vpn_dns_warn]='VPN/tunnel может изменить DNS и маршруты — не закрывай консоль провайдера до проверки доступа'
+        MSG[vpn_menu_title]='Выберите VPN/tunnel для установки (можно несколько номеров через пробел или запятую; Enter — пропустить):'
+        MSG[vpn_menu_netbird]='NetBird'
+        MSG[vpn_menu_cloudflare]='Cloudflare Tunnel (cloudflared)'
+        MSG[vpn_menu_tailscale]='Tailscale / Headscale'
+        MSG[vpn_menu_zerotier]='ZeroTier'
+        MSG[prompt_vpn_select]='Номера для установки [Enter — пропустить]: '
+        MSG[vpn_select_invalid]='Неверный выбор: %s (используй номера 1-4 через пробел)'
         ;;
     en)
         MSG[app_title]='DSS %s — Default Security Server'
@@ -841,12 +851,11 @@ load_lang() {
         MSG[err_invalid_login]='Invalid login: %s'
         MSG[err_invalid_login_hint]='Allowed: Latin letters, digits, _ and -, first char a letter or _, up to 32 chars.'
         MSG[prompt_2fa]='Enable 2FA (OTP code from an app)? (y/n) [y]: '
-        MSG[prompt_netbird]='Install NetBird? (y/n) [n]: '
         MSG[prompt_netbird_key]='NetBird setup key (Enter — install only, no netbird up): '
         MSG[err_port_range]='NEW_SSH_PORT must be a number 1024–65535'
         MSG[err_port_busy]='Port %s is already in use'
         MSG[err_no_free_port]='Could not find a free port'
-        MSG[summary_selected]='User: %s, SSH port: %s, 2FA: %s, NetBird: %s'
+        MSG[summary_selected]='User: %s, SSH port: %s, 2FA: %s, VPN/Tunnel: %s'
         MSG[netbird_ports_open]='Ports to open for NetBird: %s'
         MSG[netbird_ports_note]='(80/tcp, 443/tcp, 3478/udp are NOT opened; for self-hosted server: NETBIRD_OPEN_WEB=1)'
         MSG[root_password_will_change]='Root password will be replaced with a random one'
@@ -1126,7 +1135,6 @@ load_lang() {
         MSG[f2b_nft_fallback]='Using nftables-allports for fail2ban'
         MSG[f2b_jail_written]='fail2ban config written to %s'
         MSG[step16]='Cloudflare Tunnel'
-        MSG[prompt_cloudflare]='Install Cloudflare Tunnel (cloudflared)? (y/n) [n]: '
         MSG[prompt_cloudflare_token]='Cloudflare Tunnel token (Enter — install only): '
         MSG[cf_disabled]='Cloudflare Tunnel disabled (enable with --cloudflare-tunnel)'
         MSG[cf_downloading]='Configuring Cloudflare package repository...'
@@ -1145,10 +1153,8 @@ load_lang() {
         MSG[rollback_file_removed]='Removed created file: %s'
         MSG[step17]='Tailscale / Headscale'
         MSG[step18]='ZeroTier'
-        MSG[prompt_tailscale]='Install Tailscale (or connect to Headscale)? (y/n) [n]: '
         MSG[prompt_tailscale_authkey]='Tailscale auth key (Enter — install only): '
         MSG[prompt_tailscale_login]='Headscale/control server URL (Enter — Tailscale cloud): '
-        MSG[prompt_zerotier]='Install ZeroTier? (y/n) [n]: '
         MSG[prompt_zerotier_network]='ZeroTier network ID (16 hex chars, Enter — install only): '
         MSG[ts_disabled]='Tailscale disabled (enable with --tailscale)'
         MSG[ts_preparing_repo]='Configuring Tailscale package repository...'
@@ -1182,6 +1188,13 @@ load_lang() {
         MSG[sum_tailscale]='Tailscale'
         MSG[sum_zerotier]='ZeroTier'
         MSG[vpn_dns_warn]='VPN/tunnel software may change DNS and routes — keep provider console access until verified'
+        MSG[vpn_menu_title]='Select VPN/tunnel to install (several numbers separated by space or comma; Enter — skip):'
+        MSG[vpn_menu_netbird]='NetBird'
+        MSG[vpn_menu_cloudflare]='Cloudflare Tunnel (cloudflared)'
+        MSG[vpn_menu_tailscale]='Tailscale / Headscale'
+        MSG[vpn_menu_zerotier]='ZeroTier'
+        MSG[prompt_vpn_select]='Numbers to install [Enter — skip]: '
+        MSG[vpn_select_invalid]='Invalid selection: %s (use numbers 1-4 separated by spaces)'
         ;;
     zh)
         MSG[app_title]='DSS %s — 默认安全服务器'
@@ -1262,12 +1275,11 @@ load_lang() {
         MSG[err_invalid_login]='无效的用户名：%s'
         MSG[err_invalid_login_hint]='仅允许拉丁字母、数字、_ 和 -，首字符必须是字母或 _，最长 32 个字符。'
         MSG[prompt_2fa]='是否启用 2FA（应用生成的 OTP 验证码）？(y/n) [y]：'
-        MSG[prompt_netbird]='是否安装 NetBird？(y/n) [n]：'
         MSG[prompt_netbird_key]='NetBird Setup Key（回车 — 仅安装，不执行 netbird up）：'
         MSG[err_port_range]='NEW_SSH_PORT 必须是 1024–65535 之间的数字'
         MSG[err_port_busy]='端口 %s 已被其他进程占用'
         MSG[err_no_free_port]='无法找到空闲端口'
-        MSG[summary_selected]='用户：%s，SSH 端口：%s，2FA：%s，NetBird：%s'
+        MSG[summary_selected]='用户：%s，SSH 端口：%s，2FA：%s，VPN/Tunnel：%s'
         MSG[netbird_ports_open]='将为 NetBird 开放：%s'
         MSG[netbird_ports_note]='（不开放 80/tcp、443/tcp、3478/udp；自建服务器请设置：NETBIRD_OPEN_WEB=1）'
         MSG[root_password_will_change]='root 密码将被替换为随机密码'
@@ -1547,7 +1559,6 @@ load_lang() {
         MSG[f2b_nft_fallback]='fail2ban 使用 nftables-allports'
         MSG[f2b_jail_written]='fail2ban 配置已写入 %s'
         MSG[step16]='Cloudflare Tunnel'
-        MSG[prompt_cloudflare]='是否安装 Cloudflare Tunnel（cloudflared）？(y/n) [n]：'
         MSG[prompt_cloudflare_token]='Cloudflare Tunnel 令牌（回车 — 仅安装）：'
         MSG[cf_disabled]='Cloudflare Tunnel 已禁用（使用 --cloudflare-tunnel 启用）'
         MSG[cf_downloading]='正在配置 Cloudflare 软件源...'
@@ -1566,10 +1577,8 @@ load_lang() {
         MSG[rollback_file_removed]='已移除创建的文件：%s'
         MSG[step17]='Tailscale / Headscale'
         MSG[step18]='ZeroTier'
-        MSG[prompt_tailscale]='是否安装 Tailscale（或连接 Headscale）？(y/n) [n]：'
         MSG[prompt_tailscale_authkey]='Tailscale auth key（回车 — 仅安装）：'
         MSG[prompt_tailscale_login]='Headscale/控制服务器 URL（回车 — Tailscale 云）：'
-        MSG[prompt_zerotier]='是否安装 ZeroTier？(y/n) [n]：'
         MSG[prompt_zerotier_network]='ZeroTier 网络 ID（16 位十六进制，回车 — 仅安装）：'
         MSG[ts_disabled]='Tailscale 已禁用（使用 --tailscale 启用）'
         MSG[ts_preparing_repo]='正在配置 Tailscale 软件源...'
@@ -1603,6 +1612,13 @@ load_lang() {
         MSG[sum_tailscale]='Tailscale'
         MSG[sum_zerotier]='ZeroTier'
         MSG[vpn_dns_warn]='VPN/Tunnel 可能会修改 DNS 和路由 — 验证访问前请保留服务商控制台'
+        MSG[vpn_menu_title]='选择要安装的 VPN/Tunnel（可用空格或逗号分隔多个编号；回车 — 跳过）：'
+        MSG[vpn_menu_netbird]='NetBird'
+        MSG[vpn_menu_cloudflare]='Cloudflare Tunnel（cloudflared）'
+        MSG[vpn_menu_tailscale]='Tailscale / Headscale'
+        MSG[vpn_menu_zerotier]='ZeroTier'
+        MSG[prompt_vpn_select]='要安装的编号 [回车 — 跳过]：'
+        MSG[vpn_select_invalid]='选择无效：%s（请使用空格分隔的 1-4 编号）'
         ;;
     esac
 }
@@ -2238,10 +2254,13 @@ parse_cli_args() {
 
 acquire_lock() {
     if command -v flock >/dev/null 2>&1; then
-        if ! exec 9>"$LOCK_FILE" 2>/dev/null; then
+        # Нельзя делать 'exec 9>file 2>/dev/null': exec без команды применит
+        # 2>/dev/null ко всему shell навсегда, и readline перестанет показывать ввод.
+        if ! { : >> "$LOCK_FILE"; } 2>/dev/null; then
             err err_locked "$LOCK_FILE"
             exit 1
         fi
+        exec 9>"$LOCK_FILE"
         if ! flock -n 9; then
             err err_locked "$LOCK_FILE"
             exit 1
@@ -3219,15 +3238,57 @@ else
     esac
 fi
 
-if [ -n "$OPT_NETBIRD" ]; then
-    ENABLE_NETBIRD="$OPT_NETBIRD"
+_vpn_cli_set=0
+for _v in "$OPT_NETBIRD" "$OPT_CLOUDFLARE" "$OPT_TAILSCALE" "$OPT_ZEROTIER"; do
+    [ -n "$_v" ] && _vpn_cli_set=1
+done
+if [ "$_vpn_cli_set" = 0 ] && [ "$ASSUME_YES" != 1 ]; then
+    _v_net="n"
+    _v_cf="n"
+    _v_ts="n"
+    _v_zt="n"
+    while :; do
+        echo ""
+        printf '%s%s%s\n' "$C_BOLD" "$(t vpn_menu_title)" "$C_RESET"
+        printf '  %s[1]%s %s\n' "$C_CYAN" "$C_RESET" "$(t vpn_menu_netbird)"
+        printf '  %s[2]%s %s\n' "$C_CYAN" "$C_RESET" "$(t vpn_menu_cloudflare)"
+        printf '  %s[3]%s %s\n' "$C_CYAN" "$C_RESET" "$(t vpn_menu_tailscale)"
+        printf '  %s[4]%s %s\n' "$C_CYAN" "$C_RESET" "$(t vpn_menu_zerotier)"
+        prompt prompt_vpn_select
+        ask INPUT_VPN
+        INPUT_VPN="${INPUT_VPN//,/ }"
+        read -ra _vpn_sel <<< "$INPUT_VPN"
+        if [ "${#_vpn_sel[@]}" -eq 0 ]; then
+            break
+        fi
+        _v_net="n"
+        _v_cf="n"
+        _v_ts="n"
+        _v_zt="n"
+        _bad=""
+        for _tok in "${_vpn_sel[@]}"; do
+            case "${_tok,,}" in
+                1|netbird) _v_net="y" ;;
+                2|cloudflare|cloudflared) _v_cf="y" ;;
+                3|tailscale|headscale) _v_ts="y" ;;
+                4|zerotier) _v_zt="y" ;;
+                *) _bad="$_tok" ;;
+            esac
+        done
+        if [ -z "$_bad" ]; then
+            break
+        fi
+        warn vpn_select_invalid "$_bad"
+    done
+    ENABLE_NETBIRD="$_v_net"
+    ENABLE_CLOUDFLARE="$_v_cf"
+    ENABLE_TAILSCALE="$_v_ts"
+    ENABLE_ZEROTIER="$_v_zt"
 else
-    prompt prompt_netbird
-    ask INPUT_NETBIRD
-    case "${INPUT_NETBIRD,,}" in
-        y|yes|д|да|是|好) ENABLE_NETBIRD="y" ;;
-        *)     ENABLE_NETBIRD="n" ;;
-    esac
+    ENABLE_NETBIRD="${OPT_NETBIRD:-n}"
+    ENABLE_CLOUDFLARE="${OPT_CLOUDFLARE:-n}"
+    ENABLE_TAILSCALE="${OPT_TAILSCALE:-n}"
+    ENABLE_ZEROTIER="${OPT_ZEROTIER:-n}"
 fi
 
 NETBIRD_SETUP_KEY=""
@@ -3249,37 +3310,6 @@ if [ "$ENABLE_NETBIRD" = "y" ]; then
     fi
 fi
 
-if [ -n "$OPT_AUTO_UPDATES" ]; then
-    if [ "$OPT_AUTO_UPDATES" = "y" ]; then UPDATES_ENABLED=1; else UPDATES_ENABLED=0; fi
-else
-    prompt prompt_auto_updates
-    ask INPUT_AUTO_UPDATES
-    case "${INPUT_AUTO_UPDATES,,}" in
-        y|yes|д|да|是|好) UPDATES_ENABLED=1 ;;
-        *) UPDATES_ENABLED=0 ;;
-    esac
-fi
-if [ -n "$OPT_SYSCTL" ]; then
-    if [ "$OPT_SYSCTL" = "y" ]; then SYSCTL_ENABLED=1; else SYSCTL_ENABLED=0; fi
-else
-    prompt prompt_sysctl
-    ask INPUT_SYSCTL
-    case "${INPUT_SYSCTL,,}" in
-        y|yes|д|да|是|好) SYSCTL_ENABLED=1 ;;
-        *) SYSCTL_ENABLED=0 ;;
-    esac
-fi
-
-if [ -n "$OPT_CLOUDFLARE" ]; then
-    ENABLE_CLOUDFLARE="$OPT_CLOUDFLARE"
-else
-    prompt prompt_cloudflare
-    ask INPUT_CLOUDFLARE
-    case "${INPUT_CLOUDFLARE,,}" in
-        y|yes|д|да|是|好) ENABLE_CLOUDFLARE="y" ;;
-        *) ENABLE_CLOUDFLARE="n" ;;
-    esac
-fi
 if [ "$ENABLE_CLOUDFLARE" = "y" ]; then
     if [ -n "$OPT_CLOUDFLARE_TOKEN_FILE" ]; then
         if [ -r "$OPT_CLOUDFLARE_TOKEN_FILE" ]; then
@@ -3300,16 +3330,6 @@ if [ "$ENABLE_CLOUDFLARE" = "y" ]; then
     fi
 fi
 
-if [ -n "$OPT_TAILSCALE" ]; then
-    ENABLE_TAILSCALE="$OPT_TAILSCALE"
-else
-    prompt prompt_tailscale
-    ask INPUT_TAILSCALE
-    case "${INPUT_TAILSCALE,,}" in
-        y|yes|д|да|是|好) ENABLE_TAILSCALE="y" ;;
-        *) ENABLE_TAILSCALE="n" ;;
-    esac
-fi
 if [ "$ENABLE_TAILSCALE" = "y" ]; then
     if [ -n "$OPT_TAILSCALE_AUTH_KEY_FILE" ]; then
         if [ -r "$OPT_TAILSCALE_AUTH_KEY_FILE" ]; then
@@ -3340,16 +3360,6 @@ if [ "$ENABLE_TAILSCALE" = "y" ]; then
     fi
 fi
 
-if [ -n "$OPT_ZEROTIER" ]; then
-    ENABLE_ZEROTIER="$OPT_ZEROTIER"
-else
-    prompt prompt_zerotier
-    ask INPUT_ZEROTIER
-    case "${INPUT_ZEROTIER,,}" in
-        y|yes|д|да|是|好) ENABLE_ZEROTIER="y" ;;
-        *) ENABLE_ZEROTIER="n" ;;
-    esac
-fi
 if [ "$ENABLE_ZEROTIER" = "y" ]; then
     if [ -n "$OPT_ZEROTIER_NETWORK_FILE" ]; then
         if [ -r "$OPT_ZEROTIER_NETWORK_FILE" ]; then
@@ -3370,6 +3380,27 @@ if [ "$ENABLE_ZEROTIER" = "y" ]; then
         err zt_network_invalid
         exit 1
     fi
+fi
+
+if [ -n "$OPT_AUTO_UPDATES" ]; then
+    if [ "$OPT_AUTO_UPDATES" = "y" ]; then UPDATES_ENABLED=1; else UPDATES_ENABLED=0; fi
+else
+    prompt prompt_auto_updates
+    ask INPUT_AUTO_UPDATES
+    case "${INPUT_AUTO_UPDATES,,}" in
+        y|yes|д|да|是|好) UPDATES_ENABLED=1 ;;
+        *) UPDATES_ENABLED=0 ;;
+    esac
+fi
+if [ -n "$OPT_SYSCTL" ]; then
+    if [ "$OPT_SYSCTL" = "y" ]; then SYSCTL_ENABLED=1; else SYSCTL_ENABLED=0; fi
+else
+    prompt prompt_sysctl
+    ask INPUT_SYSCTL
+    case "${INPUT_SYSCTL,,}" in
+        y|yes|д|да|是|好) SYSCTL_ENABLED=1 ;;
+        *) SYSCTL_ENABLED=0 ;;
+    esac
 fi
 
 if [ "$ENABLE_NETBIRD" = "y" ] || [ "$ENABLE_TAILSCALE" = "y" ] || [ "$ENABLE_ZEROTIER" = "y" ] || [ "$ENABLE_CLOUDFLARE" = "y" ]; then
@@ -3415,7 +3446,23 @@ else
     fi
 fi
 
-ok summary_selected "$NEW_USER_NAME" "$NEW_SSH_PORT" "$ENABLE_2FA" "$ENABLE_NETBIRD"
+_vpn_list=""
+if [ "$ENABLE_NETBIRD" = "y" ]; then
+    _vpn_list="${_vpn_list:+$_vpn_list, }$(t vpn_menu_netbird)"
+fi
+if [ "$ENABLE_CLOUDFLARE" = "y" ]; then
+    _vpn_list="${_vpn_list:+$_vpn_list, }$(t vpn_menu_cloudflare)"
+fi
+if [ "$ENABLE_TAILSCALE" = "y" ]; then
+    _vpn_list="${_vpn_list:+$_vpn_list, }$(t vpn_menu_tailscale)"
+fi
+if [ "$ENABLE_ZEROTIER" = "y" ]; then
+    _vpn_list="${_vpn_list:+$_vpn_list, }$(t vpn_menu_zerotier)"
+fi
+if [ -z "$_vpn_list" ]; then
+    _vpn_list="—"
+fi
+ok summary_selected "$NEW_USER_NAME" "$NEW_SSH_PORT" "$ENABLE_2FA" "$_vpn_list"
 if [ "$ENABLE_NETBIRD" = "y" ]; then
     ok netbird_ports_open "$NETBIRD_PORTS_LIST"
     if [ "${NETBIRD_OPEN_WEB:-0}" != "1" ]; then

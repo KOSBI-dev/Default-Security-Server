@@ -1,6 +1,6 @@
 # Default Security Server (`dss.sh`)
 
-![version](https://img.shields.io/badge/version-v7.2.1-2ea44f)
+![version](https://img.shields.io/badge/version-v7.2.2-2ea44f)
 ![languages](https://img.shields.io/badge/languages-ru%20%7C%20en%20%7C%20zh-blue)
 ![shell](https://img.shields.io/badge/shell-bash-4eaa25?logo=gnubash&logoColor=white)
 
@@ -121,6 +121,11 @@ curl -fsSL https://raw.githubusercontent.com/KOSBI-dev/Default-Security-Server/m
 
 ### Изменения
 
+- **v7.2.2** — исправлен `acquire_lock()`: `exec 9>"$LOCK_FILE" 2>/dev/null` навсегда
+  перенаправлял stderr всего скрипта в `/dev/null`, из-за чего введённые `y`/`n` не
+  отображались; теперь stderr не трогается. Добавлено единое меню выбора
+  VPN/tunnel (NetBird, Cloudflare Tunnel, Tailscale / Headscale, ZeroTier) с
+  выбором нескольких номеров через пробел/запятую или пропуском по Enter.
 - **v7.2.1** — исправлен перевод строки после нажатия Enter на запросах по умолчанию:
   `ask()` теперь явно печатает `\n` после `read -e`.
 - **v7.2.0** — опциональные Tailscale/Headscale (шаг 17: `--tailscale`,
@@ -262,6 +267,10 @@ curl -fsSL https://raw.githubusercontent.com/KOSBI-dev/Default-Security-Server/m
 
 ### 更新记录
 
+- **v7.2.2** — 修复 `acquire_lock()`：`exec 9>"$LOCK_FILE" 2>/dev/null` 会把整个脚本的
+  stderr 永久重定向到 `/dev/null`，导致输入的 `y`/`n` 不显示；现在不再修改 stderr。
+  新增统一的 VPN/Tunnel 选择菜单（NetBird、Cloudflare Tunnel、Tailscale / Headscale、
+  ZeroTier），可用空格或逗号选择多个编号，回车跳过。
 - **v7.2.1** — 修复按回车使用默认值时提示符不换行的问题：`ask()` 在 `read -e`
   之后显式输出换行符。
 - **v7.2.0** — 可选 Tailscale/Headscale（第 17 步：`--tailscale`、
@@ -430,6 +439,15 @@ Example: `sudo DSS_LANG=en NEW_SSH_PORT=2222 bash /tmp/dss.sh`
   the user, groups, `sudo` and passwords stay new.
 
 ## Changelog
+
+### v7.2.2
+
+- Fixed `acquire_lock()`: `exec 9>"$LOCK_FILE" 2>/dev/null` permanently redirected
+  the whole script's stderr to `/dev/null`, so typed `y`/`n` characters were not
+  echoed; stderr is no longer touched.
+- Added a single VPN/tunnel selection menu (NetBird, Cloudflare Tunnel,
+  Tailscale / Headscale, ZeroTier): pick several numbers separated by spaces or
+  commas, or press Enter to skip. The summary line lists the chosen VPN/tunnels.
 
 ### v7.2.1
 
