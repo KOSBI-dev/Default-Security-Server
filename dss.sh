@@ -4,6 +4,9 @@
 # Запуск ТОЛЬКО на целевом Linux-сервере: sudo bash dss.sh
 # Если падает с "command not found" — на сервере выполни: sed -i 's/\r$//' dss.sh
 # Репозиторий: https://github.com/KOSBI-dev/Default-Security-Server
+# v7.2.1:
+#   - ask(): явный перевод строки после read -e, иначе при нажатии Enter
+#     (значения по умолчанию) следующий запрос печатался в той же строке
 # v7.2.0:
 #   - Tailscale / Headscale: --tailscale, --tailscale-auth-key-file,
 #     --tailscale-login-server; официальный репозиторий, auth key через файл или
@@ -163,7 +166,7 @@ set -E
 # =============================================================================
 # Глобальные переменные
 # =============================================================================
-SCRIPT_VERSION="v7.2.0"
+SCRIPT_VERSION="v7.2.1"
 LAST_STEP="Preparation"
 TS="$(date +%Y%m%d%H%M%S)"
 BACKUP_DIR="/root/dss-backup-$TS"
@@ -2081,8 +2084,11 @@ ask() {
         # readline (-e): Backspace/Delete/стрелки работают корректно,
         # даже если терминал шлёт ^H вместо ^?
         read -e -r _v </dev/tty || _v=""
+        # readline в неинтерактивном bash не печатает перевод строки после Enter
+        printf '\n'
     elif [ -t 0 ]; then
         read -e -r _v || _v=""
+        printf '\n'
     else
         echo "[!] No TTY / Нет TTY / 没有 TTY: sudo bash dss.sh (not via pipe / не через pipe / 不要通过管道)"
         exit 1

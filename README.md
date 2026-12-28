@@ -1,6 +1,6 @@
 # Default Security Server (`dss.sh`)
 
-![version](https://img.shields.io/badge/version-v7.2.0-2ea44f)
+![version](https://img.shields.io/badge/version-v7.2.1-2ea44f)
 ![languages](https://img.shields.io/badge/languages-ru%20%7C%20en%20%7C%20zh-blue)
 ![shell](https://img.shields.io/badge/shell-bash-4eaa25?logo=gnubash&logoColor=white)
 
@@ -121,6 +121,8 @@ curl -fsSL https://raw.githubusercontent.com/KOSBI-dev/Default-Security-Server/m
 
 ### Изменения
 
+- **v7.2.1** — исправлен перевод строки после нажатия Enter на запросах по умолчанию:
+  `ask()` теперь явно печатает `\n` после `read -e`.
 - **v7.2.0** — опциональные Tailscale/Headscale (шаг 17: `--tailscale`,
   `--tailscale-auth-key-file`, `--tailscale-login-server`, официальный репозиторий с GPG,
   ключ через `--auth-key=file:...`, проверка `tailscaled`, откат) и ZeroTier (шаг 18:
@@ -260,6 +262,8 @@ curl -fsSL https://raw.githubusercontent.com/KOSBI-dev/Default-Security-Server/m
 
 ### 更新记录
 
+- **v7.2.1** — 修复按回车使用默认值时提示符不换行的问题：`ask()` 在 `read -e`
+  之后显式输出换行符。
 - **v7.2.0** — 可选 Tailscale/Headscale（第 17 步：`--tailscale`、
   `--tailscale-auth-key-file`、`--tailscale-login-server`，带 GPG 的官方仓库，
   `--auth-key=file:...`，检查 `tailscaled`，支持回滚）与 ZeroTier（第 18 步：
@@ -426,6 +430,12 @@ Example: `sudo DSS_LANG=en NEW_SSH_PORT=2222 bash /tmp/dss.sh`
   the user, groups, `sudo` and passwords stay new.
 
 ## Changelog
+
+### v7.2.1
+
+- Fixed prompt line breaks when pressing Enter to accept defaults: `ask()` now
+  prints an explicit newline after `read -e` (Readline in non-interactive Bash
+  does not emit LF after Enter).
 
 ### v7.2.0
 
