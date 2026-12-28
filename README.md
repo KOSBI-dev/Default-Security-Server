@@ -4,235 +4,6 @@
 ![languages](https://img.shields.io/badge/languages-ru%20%7C%20en%20%7C%20zh-blue)
 ![shell](https://img.shields.io/badge/shell-bash-4eaa25?logo=gnubash&logoColor=white)
 
-Bash script for initial security hardening of a Linux server: system update,
-dedicated user, SSH keys, random SSH port, 2FA, firewall, fail2ban and optional
-NetBird / Cloudflare Tunnel (`cloudflared`) / Tailscale & Headscale / ZeroTier. Includes automatic end-to-end access
-verification (SSH, 2FA, sudo, root), logging, JSON report, dry-run mode, full
-rollback and optional security updates / sysctl hardening.
-
-> **Important:** the script modifies system files, users, passwords, SSH, PAM and
-> the firewall. Run it only on the target server, and keep access to your
-> provider console (VNC/Serial) plus a snapshot/backup in advance.
-
-## Interface language
-
-At start the script asks in English:
-
-```text
-DSS — Select language [1-3, Enter = English]
-  [1] Русский (ru)
-  [2] English (en)
-  [3] 中文 (zh)
-```
-
-Press Enter for English, or skip the menu with `DSS_LANG=ru|en|zh`.
-All messages, prompts and the final report are translated into Russian, English
-and Chinese.
-
-## Quick start
-
-Download and run (recommended):
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/KOSBI-dev/Default-Security-Server/main/dss.sh -o /tmp/dss.sh
-sudo bash /tmp/dss.sh
-```
-
-Or via pipe — the script restarts itself with a TTY:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/KOSBI-dev/Default-Security-Server/main/dss.sh | sudo bash
-```
-
-It is a good idea to read the script first: `less /tmp/dss.sh`.
-
-Check the environment without making any changes:
-
-```bash
-sudo bash /tmp/dss.sh --dry-run --lang en
-```
-
-Full CLI reference: `bash /tmp/dss.sh --help`.
-
-## CLI options
-
-| Option | Purpose |
-| --- | --- |
-| `--lang ru\|en\|zh` | interface language |
-| `--user NAME` | new user name (default `userssh`) |
-| `--port N` | SSH port (1024–65535) |
-| `--key-file PATH` | public SSH key file (can be repeated for multiple keys) |
-| `--no-2fa`, `--netbird`, `--netbird-key KEY`, `--netbird-key-file PATH` | feature toggles |
-| `--cloudflare-tunnel`, `--cloudflare-tunnel-token-file PATH` | optional Cloudflare Tunnel (`cloudflared`); token can also be entered hidden or via `CLOUDFLARE_TUNNEL_TOKEN` |
-| `--tailscale`, `--tailscale-auth-key-file PATH`, `--tailscale-login-server URL` | optional Tailscale or Headscale (auth key via file/hidden input/`TAILSCALE_AUTH_KEY`) |
-| `--zerotier`, `--zerotier-network ID`, `--zerotier-network-file PATH` | optional ZeroTier (network ID via flag/file/hidden input/`ZEROTIER_NETWORK_ID`) |
-| `--skip-upgrade`, `--auto-updates`, `--sysctl-hardening` | update / hardening toggles |
-| `--dry-run`, `--check` | validate environment and show plan without changes |
-| `--save-creds`, `--keep-port`, `--keep-passwords`, `--keep-script` | credentials and idempotency |
-| `--allow-unsynced-ntp`, `--force-container` | override safety checks |
-| `--rollback` | roll back changes from the latest backup |
-| `--yes`, `--quiet` | confirmations / verbosity |
-
-## Requirements
-
-| Item | Details |
-| --- | --- |
-| OS | Linux with `systemd`, `useradd`/`groupadd` |
-| Packages | Debian/Ubuntu (`apt`) or RHEL-compatible (`dnf`/`yum`) |
-| Privileges | run as `root` (`sudo`) |
-| SSH key | public key on one line: `ssh-ed25519 AAAA... comment` |
-| Access | provider console (VNC) in case of SSH/firewall issues |
-
-## Environment variables
-
-Example: `sudo DSS_LANG=en NEW_SSH_PORT=2222 bash /tmp/dss.sh`
-
-| Variable | Purpose |
-| --- | --- |
-| `DSS_LANG` | interface language: `ru`, `en`, `zh` (skips the menu) |
-| `NEW_SSH_PORT` | SSH port (1024–65535); random free port by default |
-| `PUBKEY` | public SSH key (can also be passed as the first argument) |
-| `SKIP_UPGRADE=1` | skip system update |
-| `NETBIRD_OPEN_WEB=1` | also open `80/tcp`, `443/tcp`, `3478/udp` (for self-hosted NetBird; `51820/udp` only by default) |
-| `DSS_KEEP_SCRIPT=1` | keep the local copy of the script after completion |
-| `DSS_SCRIPT_URL` | script URL used for restart when launched via pipe |
-| `NO_COLOR=1` | disable colors |
-| `DEBUG=1` | enable `set -x` (passwords and 2FA secrets are not traced) |
-
-## What the script does
-
-| # | Step | Action |
-| --- | --- | --- |
-| 1 | System update | `apt`/`dnf`/`yum`, non-interactive |
-| 2 | Checks and packages | dependencies, NTP time (mandatory for 2FA), current SSH ports, backups |
-| 3 | Groups | `sshusers`, `sudousers` |
-| 4 | User and root | new user + random passwords for the user and `root` |
-| 5 | sudo | rule in `/etc/sudoers.d` validated with `visudo` |
-| 6 | SSH key | single/multiple keys validation and writing to `authorized_keys` |
-| 7 | sshd_config | new port, no root/passwords/forwarding, modern KEX/cipher/MAC/key algorithms, `sshd -t`/`sshd -T` checks and auto-rollback |
-| 8 | PAM / 2FA | `pam_google_authenticator` + `pam_permit`, `common-auth`/`password-auth` disabled |
-| 9 | Apply SSH | SELinux port, switch from `ssh.socket`, restart and port check |
-| 10 | Firewall | `firewalld` or UFW, confirmation before changing an existing firewall, UFW is disabled if the SSH rule is missing |
-| 11 | fail2ban | DSS config in `jail.d/99-dss.local` (does not overwrite `jail.local`), `sshd` + `allports` + `recidive`, journald or files |
-| 12 | 2FA setup | `google-authenticator` with a single code confirmation, up to 3 attempts, `nullok` removed |
-| 13 | NetBird | optional installation (hidden key input / key file) and connection |
-| 14 | Automatic security updates | optional `unattended-upgrades` / `dnf-automatic` |
-| 15 | Sysctl hardening | optional kernel hardening via `/etc/sysctl.d/99-dss-hardening.conf` |
-| 16 | Cloudflare Tunnel | optional `cloudflared` from Cloudflare repo with GPG, token via hidden input/file, hardened systemd unit |
-| 17 | Tailscale / Headscale | optional Tailscale from official repo with GPG; auth key via file or hidden input, passed as `--auth-key=file:...`; optional `--login-server` for Headscale |
-| 18 | ZeroTier | optional `zerotier-one` from official repo with GPG key; network join via 16-hex network ID from flag/file/hidden input |
-| — | Auto verification | password hash + PAM/PTY checks for sudo and root, loopback SSH login test with temporary key and TOTP; manual new-terminal check is skipped when everything passes |
-| — | Report & rollback | log `/root/dss-<ts>.log`, JSON report `/root/dss-report-<ts>.json`, rollback metadata; `--rollback` restores the latest backup |
-
-## Important after running
-
-- **Do not close the current SSH session** until access is confirmed. When the
-  automatic check passes, you do not need to open a new terminal manually;
-  otherwise the script prints the manual verification commands.
-- New user and `root` passwords are generated randomly and shown once at the end
-  (or on abnormal exit) — save them in a password manager. `--save-creds` also
-  writes them to `/root/dss-credentials-<ts>.txt` (chmod 600).
-- `root` SSH login is disabled; the `root` password is replaced (needed for the
-  provider console / `su -`).
-- If your provider has its own firewall (Security Group), open the new SSH port
-  there (and NetBird ports if used).
-- Backups of changed configs: `/root/dss-backup-<timestamp>/`; log:
-  `/root/dss-<timestamp>.log`; report: `/root/dss-report-<timestamp>.json`.
-- Answering `n` at the final prompt (or running `--rollback`) rolls back
-  SSH/PAM/socket, fail2ban, added firewall rules, SELinux port and sysctl changes;
-  the user, groups, `sudo` and passwords stay new.
-
-## Changelog
-
-### v7.2.0
-
-- Optional Tailscale / Headscale step 17: `--tailscale`, `--tailscale-auth-key-file`,
-  `--tailscale-login-server`; official Tailscale repo with GPG key (Debian/Ubuntu/RHEL-like),
-  auth key via file/hidden input/`TAILSCALE_AUTH_KEY`, passed as `--auth-key=file:...`
-  (temp file 600, removed after `tailscale up`), `tailscaled` service checks, rollback
-  removes created repo files and disables newly installed service.
-- Optional ZeroTier step 18: `--zerotier`, `--zerotier-network`,
-  `--zerotier-network-file`; official ZeroTier repo with GPG key, network ID validated
-  as 16 hex chars and passed via hidden input/file/flag, `zerotier-cli join`,
-  service checks, rollback leaves network and removes created repo files.
-- VPN/tunnel DNS/routes warning before changes.
-
-### v7.1.0
-
-- Optional Cloudflare Tunnel (`cloudflared`) step 16:
-  `--cloudflare-tunnel`, `--cloudflare-tunnel-token-file PATH`, hidden token
-  prompt or `CLOUDFLARE_TUNNEL_TOKEN` environment variable.
-- Installs `cloudflared` from the official Cloudflare repository with GPG key;
-  token is stored in `/etc/cloudflared/token` (640 root:cloudflared) and passed
-  via `--token-file`; hardened systemd unit runs as dedicated `cloudflared` user;
-  service status is verified and created files/service are cleaned up on rollback.
-
-### v7.0.0
-
-- CLI flags (`--help`, `--lang`, `--user`, `--port`, `--key-file`, `--no-2fa`,
-  `--netbird`, `--netbird-key-file`, `--skip-upgrade`, `--auto-updates`,
-  `--sysctl-hardening`, `--dry-run`/`--check`, `--save-creds`, `--keep-port`,
-  `--keep-passwords`, `--keep-script`, `--allow-unsynced-ntp`,
-  `--force-container`, `--rollback`, `--yes`, `--quiet`).
-- Logging (`/root/dss-<ts>.log`, secrets redacted), optional credentials file,
-  JSON report.
-- fail2ban config moved to `/etc/fail2ban/jail.d/99-dss.local` (no more overwriting
-  `jail.local`), `recidive` jail, automatic banaction selection.
-- Preflight checks: disk space, default route, package manager, container,
-  listening ports, firewall status, Docker/Podman warning; confirmation before
-  changing an existing firewall; `flock` single-instance lock; INT/TERM/HUP traps.
-- 2FA: single code entry (confirmation inside `google-authenticator`), `oathtool`
-  dependency removed; NTP synchronization is mandatory for 2FA
-  (`--allow-unsynced-ntp` overrides).
-- Automatic end-of-run verification: shadow/hash checks, sudo and root password
-  checks via PAM/PTY, loopback SSH login test with temporary key and TOTP; manual
-  new-terminal step is skipped on success.
-- SSH: `HostKeyAlgorithms`, `PubkeyAcceptedAlgorithms`/`PubkeyAcceptedKeyTypes`,
-  `CASignatureAlgorithms` with `ssh -Q` filtering and version detection.
-- Optional steps 14/15: automatic security updates and sysctl hardening.
-- Full rollback (`--rollback`) using `rollback.meta` from the latest backup.
-- NetBird: setup key via hidden input/file, `--setup-key-file` when supported,
-  installer syntax check, systemd hardening drop-in.
-- Multiple SSH keys via repeated `--key-file`, reject `ssh-dss`, warn on `ssh-rsa`.
-- State file `/etc/dss.conf` (600) with `--keep-port` and `--keep-passwords`.
-
-### v6.6.2
-
-- The initial language prompt is now in English; pressing Enter selects English.
-- README is written in English with collapsible Russian and Chinese translations.
-
-### v6.6.1
-
-- Interactive prompts use `read -e` (readline): Backspace, Delete and arrow keys
-  work correctly even when the terminal sends `^H` instead of `^?`.
-
-### v6.6
-
-- Language selection at the start: `1) Русский`, `2) English`, `3) 中文`
-  (or `DSS_LANG=ru|en|zh`); all messages, prompts and the final report are translated.
-- Refreshed terminal UI: colored statuses (`[*]`, `[+]`, `[!]`, `[✗]`), step headers
-  with progress `━━━ [03/13] sshd_config ━━━`, aligned summary and access-check block.
-- `sshd_config` DSS block comment unified (English).
-- Pipe launch checks real `/dev/tty` availability and cleans up the temporary copy
-  if no TTY is available.
-
-### v6.5
-
-- `set -E`: ERR trap works inside functions; disabled in rollback/exit handler.
-- Username and public SSH key validation (single line, not a private key, known key type).
-- `sshd`: `AllowAgentForwarding no`, `AllowStreamLocalForwarding no`, `GatewayPorts no`,
-  `PermitTunnel no`, `PermitUserEnvironment no`, `IgnoreRhosts yes`,
-  `HostbasedAuthentication no`, `KerberosAuthentication no`, `GSSAPIAuthentication no`,
-  `MaxStartups 10:30:60`, `LoginGraceTime 30`, effective values checked via `sshd -T`.
-- Conflicting keys are also commented out inside `Match` blocks.
-- Compatibility with older OpenSSH (`ChallengeResponseAuthentication` fallback).
-- `fail2ban`: fallback `iptables-allports` without `ipset`, `ignoreip` sanitizing,
-  restores previous `jail.local` if the new config is invalid.
-- NetBird: installer downloaded to a file, `SKIP_UI_APP=true` passed correctly,
-  download errors handled; only `51820/udp` opened by default, `80/tcp`, `443/tcp`,
-  `3478/udp` via `NETBIRD_OPEN_WEB=1`.
-- `DEBUG=1` does not print passwords or 2FA secrets in `set -x` traces.
-
 <details>
 <summary>🇷🇺 Русский</summary>
 
@@ -515,3 +286,232 @@ curl -fsSL https://raw.githubusercontent.com/KOSBI-dev/Default-Security-Server/m
   配置注释、旧版 OpenSSH 兼容、fail2ban 与 NetBird 改进、防止 `DEBUG=1` 泄露密码/2FA。
 
 </details>
+
+Bash script for initial security hardening of a Linux server: system update,
+dedicated user, SSH keys, random SSH port, 2FA, firewall, fail2ban and optional
+NetBird / Cloudflare Tunnel (`cloudflared`) / Tailscale & Headscale / ZeroTier. Includes automatic end-to-end access
+verification (SSH, 2FA, sudo, root), logging, JSON report, dry-run mode, full
+rollback and optional security updates / sysctl hardening.
+
+> **Important:** the script modifies system files, users, passwords, SSH, PAM and
+> the firewall. Run it only on the target server, and keep access to your
+> provider console (VNC/Serial) plus a snapshot/backup in advance.
+
+## Interface language
+
+At start the script asks in English:
+
+```text
+DSS — Select language [1-3, Enter = English]
+  [1] Русский (ru)
+  [2] English (en)
+  [3] 中文 (zh)
+```
+
+Press Enter for English, or skip the menu with `DSS_LANG=ru|en|zh`.
+All messages, prompts and the final report are translated into Russian, English
+and Chinese.
+
+## Quick start
+
+Download and run (recommended):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/KOSBI-dev/Default-Security-Server/main/dss.sh -o /tmp/dss.sh
+sudo bash /tmp/dss.sh
+```
+
+Or via pipe — the script restarts itself with a TTY:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/KOSBI-dev/Default-Security-Server/main/dss.sh | sudo bash
+```
+
+It is a good idea to read the script first: `less /tmp/dss.sh`.
+
+Check the environment without making any changes:
+
+```bash
+sudo bash /tmp/dss.sh --dry-run --lang en
+```
+
+Full CLI reference: `bash /tmp/dss.sh --help`.
+
+## CLI options
+
+| Option | Purpose |
+| --- | --- |
+| `--lang ru\|en\|zh` | interface language |
+| `--user NAME` | new user name (default `userssh`) |
+| `--port N` | SSH port (1024–65535) |
+| `--key-file PATH` | public SSH key file (can be repeated for multiple keys) |
+| `--no-2fa`, `--netbird`, `--netbird-key KEY`, `--netbird-key-file PATH` | feature toggles |
+| `--cloudflare-tunnel`, `--cloudflare-tunnel-token-file PATH` | optional Cloudflare Tunnel (`cloudflared`); token can also be entered hidden or via `CLOUDFLARE_TUNNEL_TOKEN` |
+| `--tailscale`, `--tailscale-auth-key-file PATH`, `--tailscale-login-server URL` | optional Tailscale or Headscale (auth key via file/hidden input/`TAILSCALE_AUTH_KEY`) |
+| `--zerotier`, `--zerotier-network ID`, `--zerotier-network-file PATH` | optional ZeroTier (network ID via flag/file/hidden input/`ZEROTIER_NETWORK_ID`) |
+| `--skip-upgrade`, `--auto-updates`, `--sysctl-hardening` | update / hardening toggles |
+| `--dry-run`, `--check` | validate environment and show plan without changes |
+| `--save-creds`, `--keep-port`, `--keep-passwords`, `--keep-script` | credentials and idempotency |
+| `--allow-unsynced-ntp`, `--force-container` | override safety checks |
+| `--rollback` | roll back changes from the latest backup |
+| `--yes`, `--quiet` | confirmations / verbosity |
+
+## Requirements
+
+| Item | Details |
+| --- | --- |
+| OS | Linux with `systemd`, `useradd`/`groupadd` |
+| Packages | Debian/Ubuntu (`apt`) or RHEL-compatible (`dnf`/`yum`) |
+| Privileges | run as `root` (`sudo`) |
+| SSH key | public key on one line: `ssh-ed25519 AAAA... comment` |
+| Access | provider console (VNC) in case of SSH/firewall issues |
+
+## Environment variables
+
+Example: `sudo DSS_LANG=en NEW_SSH_PORT=2222 bash /tmp/dss.sh`
+
+| Variable | Purpose |
+| --- | --- |
+| `DSS_LANG` | interface language: `ru`, `en`, `zh` (skips the menu) |
+| `NEW_SSH_PORT` | SSH port (1024–65535); random free port by default |
+| `PUBKEY` | public SSH key (can also be passed as the first argument) |
+| `SKIP_UPGRADE=1` | skip system update |
+| `NETBIRD_OPEN_WEB=1` | also open `80/tcp`, `443/tcp`, `3478/udp` (for self-hosted NetBird; `51820/udp` only by default) |
+| `DSS_KEEP_SCRIPT=1` | keep the local copy of the script after completion |
+| `DSS_SCRIPT_URL` | script URL used for restart when launched via pipe |
+| `NO_COLOR=1` | disable colors |
+| `DEBUG=1` | enable `set -x` (passwords and 2FA secrets are not traced) |
+
+## What the script does
+
+| # | Step | Action |
+| --- | --- | --- |
+| 1 | System update | `apt`/`dnf`/`yum`, non-interactive |
+| 2 | Checks and packages | dependencies, NTP time (mandatory for 2FA), current SSH ports, backups |
+| 3 | Groups | `sshusers`, `sudousers` |
+| 4 | User and root | new user + random passwords for the user and `root` |
+| 5 | sudo | rule in `/etc/sudoers.d` validated with `visudo` |
+| 6 | SSH key | single/multiple keys validation and writing to `authorized_keys` |
+| 7 | sshd_config | new port, no root/passwords/forwarding, modern KEX/cipher/MAC/key algorithms, `sshd -t`/`sshd -T` checks and auto-rollback |
+| 8 | PAM / 2FA | `pam_google_authenticator` + `pam_permit`, `common-auth`/`password-auth` disabled |
+| 9 | Apply SSH | SELinux port, switch from `ssh.socket`, restart and port check |
+| 10 | Firewall | `firewalld` or UFW, confirmation before changing an existing firewall, UFW is disabled if the SSH rule is missing |
+| 11 | fail2ban | DSS config in `jail.d/99-dss.local` (does not overwrite `jail.local`), `sshd` + `allports` + `recidive`, journald or files |
+| 12 | 2FA setup | `google-authenticator` with a single code confirmation, up to 3 attempts, `nullok` removed |
+| 13 | NetBird | optional installation (hidden key input / key file) and connection |
+| 14 | Automatic security updates | optional `unattended-upgrades` / `dnf-automatic` |
+| 15 | Sysctl hardening | optional kernel hardening via `/etc/sysctl.d/99-dss-hardening.conf` |
+| 16 | Cloudflare Tunnel | optional `cloudflared` from Cloudflare repo with GPG, token via hidden input/file, hardened systemd unit |
+| 17 | Tailscale / Headscale | optional Tailscale from official repo with GPG; auth key via file or hidden input, passed as `--auth-key=file:...`; optional `--login-server` for Headscale |
+| 18 | ZeroTier | optional `zerotier-one` from official repo with GPG key; network join via 16-hex network ID from flag/file/hidden input |
+| — | Auto verification | password hash + PAM/PTY checks for sudo and root, loopback SSH login test with temporary key and TOTP; manual new-terminal check is skipped when everything passes |
+| — | Report & rollback | log `/root/dss-<ts>.log`, JSON report `/root/dss-report-<ts>.json`, rollback metadata; `--rollback` restores the latest backup |
+
+## Important after running
+
+- **Do not close the current SSH session** until access is confirmed. When the
+  automatic check passes, you do not need to open a new terminal manually;
+  otherwise the script prints the manual verification commands.
+- New user and `root` passwords are generated randomly and shown once at the end
+  (or on abnormal exit) — save them in a password manager. `--save-creds` also
+  writes them to `/root/dss-credentials-<ts>.txt` (chmod 600).
+- `root` SSH login is disabled; the `root` password is replaced (needed for the
+  provider console / `su -`).
+- If your provider has its own firewall (Security Group), open the new SSH port
+  there (and NetBird ports if used).
+- Backups of changed configs: `/root/dss-backup-<timestamp>/`; log:
+  `/root/dss-<timestamp>.log`; report: `/root/dss-report-<timestamp>.json`.
+- Answering `n` at the final prompt (or running `--rollback`) rolls back
+  SSH/PAM/socket, fail2ban, added firewall rules, SELinux port and sysctl changes;
+  the user, groups, `sudo` and passwords stay new.
+
+## Changelog
+
+### v7.2.0
+
+- Optional Tailscale / Headscale step 17: `--tailscale`, `--tailscale-auth-key-file`,
+  `--tailscale-login-server`; official Tailscale repo with GPG key (Debian/Ubuntu/RHEL-like),
+  auth key via file/hidden input/`TAILSCALE_AUTH_KEY`, passed as `--auth-key=file:...`
+  (temp file 600, removed after `tailscale up`), `tailscaled` service checks, rollback
+  removes created repo files and disables newly installed service.
+- Optional ZeroTier step 18: `--zerotier`, `--zerotier-network`,
+  `--zerotier-network-file`; official ZeroTier repo with GPG key, network ID validated
+  as 16 hex chars and passed via hidden input/file/flag, `zerotier-cli join`,
+  service checks, rollback leaves network and removes created repo files.
+- VPN/tunnel DNS/routes warning before changes.
+
+### v7.1.0
+
+- Optional Cloudflare Tunnel (`cloudflared`) step 16:
+  `--cloudflare-tunnel`, `--cloudflare-tunnel-token-file PATH`, hidden token
+  prompt or `CLOUDFLARE_TUNNEL_TOKEN` environment variable.
+- Installs `cloudflared` from the official Cloudflare repository with GPG key;
+  token is stored in `/etc/cloudflared/token` (640 root:cloudflared) and passed
+  via `--token-file`; hardened systemd unit runs as dedicated `cloudflared` user;
+  service status is verified and created files/service are cleaned up on rollback.
+
+### v7.0.0
+
+- CLI flags (`--help`, `--lang`, `--user`, `--port`, `--key-file`, `--no-2fa`,
+  `--netbird`, `--netbird-key-file`, `--skip-upgrade`, `--auto-updates`,
+  `--sysctl-hardening`, `--dry-run`/`--check`, `--save-creds`, `--keep-port`,
+  `--keep-passwords`, `--keep-script`, `--allow-unsynced-ntp`,
+  `--force-container`, `--rollback`, `--yes`, `--quiet`).
+- Logging (`/root/dss-<ts>.log`, secrets redacted), optional credentials file,
+  JSON report.
+- fail2ban config moved to `/etc/fail2ban/jail.d/99-dss.local` (no more overwriting
+  `jail.local`), `recidive` jail, automatic banaction selection.
+- Preflight checks: disk space, default route, package manager, container,
+  listening ports, firewall status, Docker/Podman warning; confirmation before
+  changing an existing firewall; `flock` single-instance lock; INT/TERM/HUP traps.
+- 2FA: single code entry (confirmation inside `google-authenticator`), `oathtool`
+  dependency removed; NTP synchronization is mandatory for 2FA
+  (`--allow-unsynced-ntp` overrides).
+- Automatic end-of-run verification: shadow/hash checks, sudo and root password
+  checks via PAM/PTY, loopback SSH login test with temporary key and TOTP; manual
+  new-terminal step is skipped on success.
+- SSH: `HostKeyAlgorithms`, `PubkeyAcceptedAlgorithms`/`PubkeyAcceptedKeyTypes`,
+  `CASignatureAlgorithms` with `ssh -Q` filtering and version detection.
+- Optional steps 14/15: automatic security updates and sysctl hardening.
+- Full rollback (`--rollback`) using `rollback.meta` from the latest backup.
+- NetBird: setup key via hidden input/file, `--setup-key-file` when supported,
+  installer syntax check, systemd hardening drop-in.
+- Multiple SSH keys via repeated `--key-file`, reject `ssh-dss`, warn on `ssh-rsa`.
+- State file `/etc/dss.conf` (600) with `--keep-port` and `--keep-passwords`.
+
+### v6.6.2
+
+- The initial language prompt is now in English; pressing Enter selects English.
+- README is written in English with collapsible Russian and Chinese translations.
+
+### v6.6.1
+
+- Interactive prompts use `read -e` (readline): Backspace, Delete and arrow keys
+  work correctly even when the terminal sends `^H` instead of `^?`.
+
+### v6.6
+
+- Language selection at the start: `1) Русский`, `2) English`, `3) 中文`
+  (or `DSS_LANG=ru|en|zh`); all messages, prompts and the final report are translated.
+- Refreshed terminal UI: colored statuses (`[*]`, `[+]`, `[!]`, `[✗]`), step headers
+  with progress `━━━ [03/13] sshd_config ━━━`, aligned summary and access-check block.
+- `sshd_config` DSS block comment unified (English).
+- Pipe launch checks real `/dev/tty` availability and cleans up the temporary copy
+  if no TTY is available.
+
+### v6.5
+
+- `set -E`: ERR trap works inside functions; disabled in rollback/exit handler.
+- Username and public SSH key validation (single line, not a private key, known key type).
+- `sshd`: `AllowAgentForwarding no`, `AllowStreamLocalForwarding no`, `GatewayPorts no`,
+  `PermitTunnel no`, `PermitUserEnvironment no`, `IgnoreRhosts yes`,
+  `HostbasedAuthentication no`, `KerberosAuthentication no`, `GSSAPIAuthentication no`,
+  `MaxStartups 10:30:60`, `LoginGraceTime 30`, effective values checked via `sshd -T`.
+- Conflicting keys are also commented out inside `Match` blocks.
+- Compatibility with older OpenSSH (`ChallengeResponseAuthentication` fallback).
+- `fail2ban`: fallback `iptables-allports` without `ipset`, `ignoreip` sanitizing,
+  restores previous `jail.local` if the new config is invalid.
+- NetBird: installer downloaded to a file, `SKIP_UI_APP=true` passed correctly,
+  download errors handled; only `51820/udp` opened by default, `80/tcp`, `443/tcp`,
+  `3478/udp` via `NETBIRD_OPEN_WEB=1`.
+- `DEBUG=1` does not print passwords or 2FA secrets in `set -x` traces.
