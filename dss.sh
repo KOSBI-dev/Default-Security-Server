@@ -4,6 +4,9 @@
 # Запуск ТОЛЬКО на целевом Linux-сервере: sudo bash dss.sh
 # Если падает с "command not found" — на сервере выполни: sed -i 's/\r$//' dss.sh
 # Репозиторий: https://github.com/KOSBI-dev/Default-Security-Server
+# v7.2.6:
+#   - 2FA: google-authenticator запускается через script (PTY), поэтому QR-код
+#     снова отображается в терминале, а вывод по-прежнему пишется в tee-лог
 # v7.2.5:
 #   - ввод публичного SSH-ключа скрыт (ask_secret), как у ключа NetBird:
 #     вставка длинного ключа больше не дублируется/ломается в Readline
@@ -234,7 +237,7 @@ set -E
 # =============================================================================
 # Глобальные переменные
 # =============================================================================
-SCRIPT_VERSION="v7.2.5"
+SCRIPT_VERSION="v7.2.6"
 LAST_STEP="Preparation"
 TS="$(date +%Y%m%d%H%M%S)"
 BACKUP_DIR="/root/dss-backup-$TS"
@@ -4358,7 +4361,14 @@ if [ "$ENABLE_2FA" = "y" ]; then
         chmod 600 "$_ga_log" 2>/dev/null || true
         # Вариант 2: один ввод кода — в самом google-authenticator (подтверждение).
         # Вывод дублируем в файл, чтобы проверить маркер Code confirmed.
-        sudo -H -u "$NEW_USER_NAME" google-authenticator -t -d -f -r 3 -R 30 -w 17 -s "$GA_FILE" 2>&1 | tee "$_ga_log"
+        # google-authenticator рисует QR-код только если stdout — TTY, поэтому
+        # через script (PTY) сохраняем QR и одновременно пишем вывод в tee-лог.
+        if command -v script >/dev/null 2>&1; then
+            _ga_cmd="sudo -H -u \"$NEW_USER_NAME\" google-authenticator -t -d -f -r 3 -R 30 -w 17 -s \"$GA_FILE\""
+            script -q -e -c "$_ga_cmd" /dev/null 2>&1 | tee "$_ga_log"
+        else
+            sudo -H -u "$NEW_USER_NAME" google-authenticator -t -d -f -r 3 -R 30 -w 17 -s "$GA_FILE" 2>&1 | tee "$_ga_log"
+        fi
         _ga_rc=${PIPESTATUS[0]}
         if [ "$_ga_rc" -ne 0 ]; then
             err ga_error
