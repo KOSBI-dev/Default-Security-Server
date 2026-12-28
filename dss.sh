@@ -4,6 +4,8 @@
 # Запуск ТОЛЬКО на целевом Linux-сервере: sudo bash dss.sh
 # Если падает с "command not found" — на сервере выполни: sed -i 's/\r$//' dss.sh
 # Репозиторий: https://github.com/KOSBI-dev/Default-Security-Server
+# v7.2.10:
+#   - 2FA: WINDOW_SIZE 3 (-w 3 вместо -w 17)
 # v7.2.9:
 #   - итоговая сводка: ширина колонки меток рассчитывается по самой длинной
 #     метке (значения больше не слипаются), невыбранные VPN/tunnel не выводятся
@@ -228,7 +230,7 @@ set -E
 # =============================================================================
 # Глобальные переменные
 # =============================================================================
-SCRIPT_VERSION="v7.2.9"
+SCRIPT_VERSION="v7.2.10"
 LAST_STEP="Preparation"
 TS="$(date +%Y%m%d%H%M%S)"
 BACKUP_DIR="/root/dss-backup-$TS"
@@ -604,7 +606,7 @@ load_lang() {
         MSG[tfa_nullok_remove_failed]='Не удалось убрать nullok — проверь %s вручную'
         MSG[tfa_not_configured_title]='2FA НЕ НАСТРОЕНА — сейчас вход ТОЛЬКО ПО КЛЮЧУ'
         MSG[tfa_fix_manually]='Исправь вручную:'
-        MSG[tfa_fix_cmd1]='sudo -H -u %s google-authenticator -t -d -f -r 3 -R 30 -w 17'
+        MSG[tfa_fix_cmd1]='sudo -H -u %s google-authenticator -t -d -f -r 3 -R 30 -w 3'
         MSG[tfa_fix_cmd2]='sudo sed -i -E "s/(pam_google_authenticator\\.so)[[:space:]]+nullok/\\1/" %s'
 
         MSG[curl_missing_netbird]='curl не найден; установи NetBird вручную: curl -fsSL https://pkgs.netbird.io/install.sh | sh'
@@ -1029,7 +1031,7 @@ load_lang() {
         MSG[tfa_nullok_remove_failed]='Failed to remove nullok — check %s manually'
         MSG[tfa_not_configured_title]='2FA IS NOT CONFIGURED — login is KEY-ONLY now'
         MSG[tfa_fix_manually]='Fix manually:'
-        MSG[tfa_fix_cmd1]='sudo -H -u %s google-authenticator -t -d -f -r 3 -R 30 -w 17'
+        MSG[tfa_fix_cmd1]='sudo -H -u %s google-authenticator -t -d -f -r 3 -R 30 -w 3'
         MSG[tfa_fix_cmd2]='sudo sed -i -E "s/(pam_google_authenticator\\.so)[[:space:]]+nullok/\\1/" %s'
 
         MSG[curl_missing_netbird]='curl not found; install NetBird manually: curl -fsSL https://pkgs.netbird.io/install.sh | sh'
@@ -1454,7 +1456,7 @@ load_lang() {
         MSG[tfa_nullok_remove_failed]='未能移除 nullok — 请手动检查 %s'
         MSG[tfa_not_configured_title]='2FA 未配置 — 当前仅允许密钥登录'
         MSG[tfa_fix_manually]='请手动修复：'
-        MSG[tfa_fix_cmd1]='sudo -H -u %s google-authenticator -t -d -f -r 3 -R 30 -w 17'
+        MSG[tfa_fix_cmd1]='sudo -H -u %s google-authenticator -t -d -f -r 3 -R 30 -w 3'
         MSG[tfa_fix_cmd2]='sudo sed -i -E "s/(pam_google_authenticator\\.so)[[:space:]]+nullok/\\1/" %s'
 
         MSG[curl_missing_netbird]='未找到 curl；请手动安装 NetBird：curl -fsSL https://pkgs.netbird.io/install.sh | sh'
@@ -3070,7 +3072,7 @@ auto_verify_access() {
             _all_ok=0
         else
             # +1 шаг: код подтверждения уже мог быть использован (DISALLOW_REUSE),
-            # а окно google-authenticator задано широким (-w 17)
+            # окно google-authenticator -w 3 принимает текущий код ±1 шаг
             _totp="$(totp_from_ga_file "${USER_HOME}/.google_authenticator" 1 2>/dev/null || true)"
             if [ -z "$_totp" ]; then
                 warn auto_ssh_skip "$(t auto_ssh_reason_2fa)"
@@ -4457,10 +4459,10 @@ if [ "$ENABLE_2FA" = "y" ]; then
         # google-authenticator рисует QR-код только если stdout — TTY, поэтому
         # через script (PTY) сохраняем QR и одновременно пишем вывод в tee-лог.
         if command -v script >/dev/null 2>&1; then
-            _ga_cmd="sudo -H -u \"$NEW_USER_NAME\" google-authenticator -t -d -f -r 3 -R 30 -w 17 -C -s \"$GA_FILE\""
+            _ga_cmd="sudo -H -u \"$NEW_USER_NAME\" google-authenticator -t -d -f -r 3 -R 30 -w 3 -C -s \"$GA_FILE\""
             script -q -e -c "$_ga_cmd" /dev/null 2>&1 | tee "$_ga_log"
         else
-            sudo -H -u "$NEW_USER_NAME" google-authenticator -t -d -f -r 3 -R 30 -w 17 -C -s "$GA_FILE" 2>&1 | tee "$_ga_log"
+            sudo -H -u "$NEW_USER_NAME" google-authenticator -t -d -f -r 3 -R 30 -w 3 -C -s "$GA_FILE" 2>&1 | tee "$_ga_log"
         fi
         _ga_rc=${PIPESTATUS[0]}
         if [ "$_ga_rc" -ne 0 ]; then
