@@ -4,6 +4,9 @@
 # Запуск ТОЛЬКО на целевом Linux-сервере: sudo bash dss.sh
 # Если падает с "command not found" — на сервере выполни: sed -i 's/\r$//' dss.sh
 # Репозиторий: https://github.com/KOSBI-dev/Default-Security-Server
+# v7.2.5:
+#   - ввод публичного SSH-ключа скрыт (ask_secret), как у ключа NetBird:
+#     вставка длинного ключа больше не дублируется/ломается в Readline
 # v7.2.4:
 #   - configure_input_filter(): русские буквы (и №«») в запросах ask()/
 #     ask_secret() блокируются через Readline-макрос — не вводятся вообще
@@ -231,7 +234,7 @@ set -E
 # =============================================================================
 # Глобальные переменные
 # =============================================================================
-SCRIPT_VERSION="v7.2.4"
+SCRIPT_VERSION="v7.2.5"
 LAST_STEP="Preparation"
 TS="$(date +%Y%m%d%H%M%S)"
 BACKUP_DIR="/root/dss-backup-$TS"
@@ -3733,7 +3736,7 @@ elif [ -n "${PUBKEY:-}" ]; then
     [ -n "$_key" ] && KEYS_TO_ADD+=("$_key")
 else
     prompt prompt_pubkey
-    ask PUBKEY
+    ask_secret PUBKEY
     _key="${PUBKEY//$'\r'/}"
     [ -n "$_key" ] && KEYS_TO_ADD+=("$_key")
 fi
