@@ -4,6 +4,9 @@
 # Запуск ТОЛЬКО на целевом Linux-сервере: sudo bash dss.sh
 # Если падает с "command not found" — на сервере выполни: sed -i 's/\r$//' dss.sh
 # Репозиторий: https://github.com/KOSBI-dev/Default-Security-Server
+# v7.2.9:
+#   - итоговая сводка: ширина колонки меток рассчитывается по самой длинной
+#     метке (значения больше не слипаются), невыбранные VPN/tunnel не выводятся
 # v7.2.8:
 #   - 2FA: google-authenticator -C генерирует секрет/QR, а OTP-код вводится
 #     через собственный _dss_read_line (Backspace/DEL работают корректно)
@@ -225,7 +228,7 @@ set -E
 # =============================================================================
 # Глобальные переменные
 # =============================================================================
-SCRIPT_VERSION="v7.2.8"
+SCRIPT_VERSION="v7.2.9"
 LAST_STEP="Preparation"
 TS="$(date +%Y%m%d%H%M%S)"
 BACKUP_DIR="/root/dss-backup-$TS"
@@ -1772,8 +1775,17 @@ warn_i() {
     _log_line "    [!] $_out"
 }
 
+display_width() {
+    local _s="$1" _w
+    _w="$(printf '%s' "$_s" | wc -L 2>/dev/null | tr -d '[:space:]' || true)"
+    case "$_w" in
+        ''|*[!0-9]*) _w="${#_s}" ;;
+    esac
+    printf '%s' "$_w"
+}
+
 kv() {
-    local _label _val _logval
+    local _label _val _logval _w _pad
     _label="$(t "$1")"
     _val="$2"
     _logval="$_val"
@@ -1782,7 +1794,12 @@ kv() {
             _logval="***"
             ;;
     esac
-    printf '  %s%-26s%s %s\n' "$C_DIM" "$_label" "$C_RESET" "$_val"
+    _w="$(display_width "$_label")"
+    _pad=$(( ${KV_WIDTH:-26} - _w ))
+    if [ "$_pad" -lt 2 ]; then
+        _pad=2
+    fi
+    printf '  %s%s%s%*s%s\n' "$C_DIM" "$_label" "$C_RESET" "$_pad" "" "$_val"
     _log_line "  $_label $_logval"
 }
 
@@ -5122,6 +5139,17 @@ write_rollback_meta
 LAST_STEP="$(t step_summary)"
 echo ""
 printf '%s━━━ %s ━━━%s\n' "$C_BOLD$C_CYAN" "$(t sum_title)" "$C_RESET"
+_KV_WIDTH_SAVED="${KV_WIDTH:-}"
+KV_WIDTH=0
+for _k in label_host label_ssh_port label_login label_password_sudo label_root_login \
+          label_root_password_console label_backups sum_access sum_2fa_label sum_firewall \
+          sum_netbird sum_netbird_ports sum_cloudflare sum_tailscale sum_zerotier sum_os_update; do
+    _kw="$(display_width "$(t "$_k")")"
+    if [ "$_kw" -gt "$KV_WIDTH" ]; then
+        KV_WIDTH="$_kw"
+    fi
+done
+KV_WIDTH=$((KV_WIDTH + 2))
 kv label_host "$(hostname)"
 kv label_ssh_port "$NEW_SSH_PORT"
 kv label_login "$NEW_USER_NAME"
@@ -5144,8 +5172,6 @@ if [ "$ENABLE_NETBIRD" = "y" ]; then
     kv sum_netbird "$(t sum_installed)"
     kv sum_netbird_ports "$NETBIRD_PORTS_LIST"
     if [ -z "$NETBIRD_SETUP_KEY" ]; then note sum_run_netbird; fi
-else
-    kv sum_netbird "$(t sum_no)"
 fi
 if [ "$ENABLE_CLOUDFLARE" = "y" ]; then
     if [ "$CLOUDFLARE_INSTALLED" = 1 ]; then
@@ -5153,8 +5179,6 @@ if [ "$ENABLE_CLOUDFLARE" = "y" ]; then
     else
         kv sum_cloudflare "$(t status_error)"
     fi
-else
-    kv sum_cloudflare "$(t sum_no)"
 fi
 if [ "$ENABLE_TAILSCALE" = "y" ]; then
     if [ "$TAILSCALE_INSTALLED" = 1 ]; then
@@ -5162,8 +5186,6 @@ if [ "$ENABLE_TAILSCALE" = "y" ]; then
     else
         kv sum_tailscale "$(t status_error)"
     fi
-else
-    kv sum_tailscale "$(t sum_no)"
 fi
 if [ "$ENABLE_ZEROTIER" = "y" ]; then
     if [ "$ZEROTIER_INSTALLED" = 1 ]; then
@@ -5171,10 +5193,9 @@ if [ "$ENABLE_ZEROTIER" = "y" ]; then
     else
         kv sum_zerotier "$(t status_error)"
     fi
-else
-    kv sum_zerotier "$(t sum_no)"
 fi
 kv sum_os_update "$(t "status_$UPGRADE_STATUS")"
+KV_WIDTH="$_KV_WIDTH_SAVED"
 if [ "$NEED_REBOOT" = 1 ]; then
     warn sum_reboot_needed
 fi
