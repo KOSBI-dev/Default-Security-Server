@@ -4,6 +4,9 @@
 # Запуск ТОЛЬКО на целевом Linux-сервере: sudo bash dss.sh
 # Если падает с "command not found" — на сервере выполни: sed -i 's/\r$//' dss.sh
 # Репозиторий: https://github.com/KOSBI-dev/Default-Security-Server
+# v7.2.13:
+#   - архив секретов отдаётся по временной HTTPS-ссылке (self-signed),
+#     через 5 минут архив, сервер и временный порт удаляются автоматически
 # v7.2.12:
 #   - архив секретов /root/dss-secrets-<ts>.tar.gz (пароли, 2FA, VPN-токены,
 #     отчёт/лог), в конце скрипт предлагает скачать его на ПК
@@ -237,7 +240,7 @@ set -E
 # =============================================================================
 # Глобальные переменные
 # =============================================================================
-SCRIPT_VERSION="v7.2.12"
+SCRIPT_VERSION="v7.2.13"
 LAST_STEP="Preparation"
 TS="$(date +%Y%m%d%H%M%S)"
 BACKUP_DIR="/root/dss-backup-$TS"
@@ -674,11 +677,10 @@ load_lang() {
         MSG[final_script_done]='Скрипт %s завершён.'
         MSG[secrets_archive_created]='Архив с секретами создан: %s (chmod 600)'
         MSG[secrets_archive_failed]='Не удалось создать архив с секретами'
-        MSG[prompt_download_archive]='Скачать архив с секретами на ПК? (y/n) [n]: '
-        MSG[secrets_download_ready]='Архив для скачивания: %s'
-        MSG[secrets_download_cmd]='Выполни на ПК:'
-        MSG[secrets_download_delete]='После скачивания удали архив на сервере: rm %s'
-        MSG[secrets_archive_copy_failed]='Не удалось скопировать архив в домашнюю папку пользователя'
+        MSG[secrets_link_ready]='Ссылка на архив с секретами (действует 5 минут):'
+        MSG[secrets_link_selfsigned]='Сертификат самоподписанный — браузер попросит подтвердить исключение.'
+        MSG[secrets_link_expires]='Архив, сервер и порт будут удалены через 5 минут.'
+        MSG[secrets_link_failed]='Не удалось запустить временную ссылку для архива: %s'
         MSG[script_removed]='Локальная копия скрипта удалена.'
         MSG[help_text]='DSS — скрипт начальной настройки безопасности Linux-сервера\n\nИспользование: sudo bash dss.sh [опции]\n\nОпции:\n  -h, --help                 показать эту справку\n  --lang ru|en|zh            язык интерфейса\n  --user NAME                имя нового пользователя (по умолчанию userssh)\n  --port N                   порт SSH (1024-65535)\n  --key-file PATH            файл с публичным SSH-ключом (можно несколько раз)\n  --no-2fa                   не включать 2FA\n  --netbird                  установить NetBird\n  --netbird-key KEY          setup key NetBird\n  --netbird-key-file PATH    файл с setup key NetBird\n  --cloudflare-tunnel        установить Cloudflare Tunnel (cloudflared)\n  --cloudflare-tunnel-token-file PATH  файл с токеном Cloudflare Tunnel\n  --tailscale                установить Tailscale (или подключить к Headscale)\n  --tailscale-auth-key-file PATH  файл с auth key Tailscale\n  --tailscale-login-server URL    URL control-сервера Headscale\n  --zerotier                 установить ZeroTier\n  --zerotier-network ID      ID сети ZeroTier (16 hex-символов)\n  --zerotier-network-file PATH    файл с ID сети ZeroTier\n  --skip-upgrade             пропустить обновление системы\n  --auto-updates             включить автообновления безопасности\n  --sysctl-hardening         включить sysctl-харденинг\n  --dry-run, --check         проверить окружение и показать план без изменений\n  --save-creds               сохранить пароли в /root/dss-credentials-<ts>.txt\n  --keep-port                использовать сохранённый порт из /etc/dss.conf\n  --keep-passwords           не менять существующие пароли пользователя и root\n  --keep-script              не удалять локальную копию скрипта\n  --allow-unsynced-ntp       разрешить 2FA без синхронизации NTP\n  --force-container          разрешить запуск в контейнере\n  --rollback                 откатить изменения из последнего бэкапа\n  --yes                      не задавать подтверждающих вопросов\n  --quiet                    меньше информационного вывода\n\nПеременные окружения: DSS_LANG, NEW_SSH_PORT, PUBKEY, SKIP_UPGRADE, NETBIRD_OPEN_WEB, DSS_KEEP_SCRIPT, DEBUG, NO_COLOR'
         MSG[cli_unknown]='Неизвестная опция: %s (см. --help)'
@@ -1107,11 +1109,10 @@ load_lang() {
         MSG[final_script_done]='Script %s finished.'
         MSG[secrets_archive_created]='Secrets archive created: %s (chmod 600)'
         MSG[secrets_archive_failed]='Failed to create secrets archive'
-        MSG[prompt_download_archive]='Download secrets archive to PC? (y/n) [n]: '
-        MSG[secrets_download_ready]='Archive ready for download: %s'
-        MSG[secrets_download_cmd]='Run on your PC:'
-        MSG[secrets_download_delete]='After downloading, delete the archive on the server: rm %s'
-        MSG[secrets_archive_copy_failed]='Failed to copy archive to the user home directory'
+        MSG[secrets_link_ready]='Secrets archive link (valid for 5 minutes):'
+        MSG[secrets_link_selfsigned]='Self-signed certificate — the browser will ask you to accept the warning.'
+        MSG[secrets_link_expires]='The archive, server, and port will be removed in 5 minutes.'
+        MSG[secrets_link_failed]='Failed to start temporary download link for archive: %s'
         MSG[script_removed]='Local copy of the script removed.'
         MSG[help_text]='DSS — Linux server initial security hardening script\n\nUsage: sudo bash dss.sh [options]\n\nOptions:\n  -h, --help                 show this help\n  --lang ru|en|zh            interface language\n  --user NAME                new user name (default userssh)\n  --port N                   SSH port (1024-65535)\n  --key-file PATH            public SSH key file (can be repeated)\n  --no-2fa                   do not enable 2FA\n  --netbird                  install NetBird\n  --netbird-key KEY          NetBird setup key\n  --netbird-key-file PATH    file with NetBird setup key\n  --cloudflare-tunnel        install Cloudflare Tunnel (cloudflared)\n  --cloudflare-tunnel-token-file PATH  file with Cloudflare Tunnel token\n  --tailscale                install Tailscale (or connect to Headscale)\n  --tailscale-auth-key-file PATH  file with Tailscale auth key\n  --tailscale-login-server URL    Headscale/control server URL\n  --zerotier                 install ZeroTier\n  --zerotier-network ID      ZeroTier network ID (16 hex chars)\n  --zerotier-network-file PATH    file with ZeroTier network ID\n  --skip-upgrade             skip system update\n  --auto-updates             enable automatic security updates\n  --sysctl-hardening         enable sysctl hardening\n  --dry-run, --check         check environment and show plan without changes\n  --save-creds               save passwords to /root/dss-credentials-<ts>.txt\n  --keep-port                use saved SSH port from /etc/dss.conf\n  --keep-passwords           do not change existing user and root passwords\n  --keep-script              do not delete local copy of the script\n  --allow-unsynced-ntp       allow 2FA without NTP synchronization\n  --force-container          allow running inside a container\n  --rollback                 roll back changes from the latest backup\n  --yes                      do not ask confirmation questions\n  --quiet                    less informational output\n\nEnvironment variables: DSS_LANG, NEW_SSH_PORT, PUBKEY, SKIP_UPGRADE, NETBIRD_OPEN_WEB, DSS_KEEP_SCRIPT, DEBUG, NO_COLOR'
         MSG[cli_unknown]='Unknown option: %s (see --help)'
@@ -1540,11 +1541,10 @@ load_lang() {
         MSG[final_script_done]='脚本 %s 已完成。'
         MSG[secrets_archive_created]='已创建密钥归档：%s（chmod 600）'
         MSG[secrets_archive_failed]='创建密钥归档失败'
-        MSG[prompt_download_archive]='是否将密钥归档下载到电脑？(y/n) [n]：'
-        MSG[secrets_download_ready]='可供下载的归档：%s'
-        MSG[secrets_download_cmd]='请在电脑上运行：'
-        MSG[secrets_download_delete]='下载后请在服务器上删除归档：rm %s'
-        MSG[secrets_archive_copy_failed]='无法将归档复制到用户主目录'
+        MSG[secrets_link_ready]='密钥归档下载链接（5 分钟内有效）：'
+        MSG[secrets_link_selfsigned]='自签名证书 — 浏览器会要求确认继续访问。'
+        MSG[secrets_link_expires]='归档、临时服务器和端口将在 5 分钟后自动删除。'
+        MSG[secrets_link_failed]='无法为归档启动临时下载链接：%s'
         MSG[script_removed]='脚本的本地副本已删除。'
         MSG[help_text]='DSS — Linux 服务器初始安全加固脚本\n\n用法：sudo bash dss.sh [选项]\n\n选项：\n  -h, --help                 显示此帮助\n  --lang ru|en|zh            界面语言\n  --user NAME                新用户名（默认 userssh）\n  --port N                   SSH 端口（1024-65535）\n  --key-file PATH            公钥文件（可重复指定）\n  --no-2fa                   不启用 2FA\n  --netbird                  安装 NetBird\n  --netbird-key KEY          NetBird setup key\n  --netbird-key-file PATH    包含 NetBird setup key 的文件\n  --cloudflare-tunnel        安装 Cloudflare Tunnel（cloudflared）\n  --cloudflare-tunnel-token-file PATH  Cloudflare Tunnel 令牌文件\n  --tailscale                安装 Tailscale（或连接 Headscale）\n  --tailscale-auth-key-file PATH  Tailscale auth key 文件\n  --tailscale-login-server URL    Headscale/控制服务器 URL\n  --zerotier                 安装 ZeroTier\n  --zerotier-network ID      ZeroTier 网络 ID（16 位十六进制）\n  --zerotier-network-file PATH    ZeroTier 网络 ID 文件\n  --skip-upgrade             跳过系统更新\n  --auto-updates             启用自动安全更新\n  --sysctl-hardening         启用 sysctl 加固\n  --dry-run, --check         检查环境并显示计划，不做更改\n  --save-creds               将密码保存到 /root/dss-credentials-<ts>.txt\n  --keep-port                使用 /etc/dss.conf 中保存的 SSH 端口\n  --keep-passwords           不修改现有用户和 root 密码\n  --keep-script              不删除脚本的本地副本\n  --allow-unsynced-ntp       允许在未同步 NTP 时启用 2FA\n  --force-container          允许在容器内运行\n  --rollback                 从最新备份回滚更改\n  --yes                      不询问确认问题\n  --quiet                    减少信息输出\n\n环境变量：DSS_LANG, NEW_SSH_PORT, PUBKEY, SKIP_UPGRADE, NETBIRD_OPEN_WEB, DSS_KEEP_SCRIPT, DEBUG, NO_COLOR'
         MSG[cli_unknown]='未知选项：%s（参见 --help）'
@@ -3118,46 +3118,193 @@ build_secrets_archive() {
     rm -rf "$_stage" 2>/dev/null || true
     SECRETS_STAGE=""
     if [ "$SECRETS_ARCHIVE_READY" = 1 ]; then
-        ok secrets_archive_created "$SECRETS_ARCHIVE"
         return 0
     fi
     warn secrets_archive_failed
     return 1
 }
 
-offer_secrets_download() {
-    local _input _dest_dir _dest_file _c_ip _c_port _s_ip _s_port
+serve_secrets_archive() {
+    local _ttl _dir _archive_path _p _port _token _c_ip _c_port _s_ip _s_port _i _pid _ready _url_host
     [ "$SECRETS_ARCHIVE_READY" = 1 ] || return 0
-    if [ "$ASSUME_YES" = 1 ]; then
-        return 0
+    if ! command -v python3 >/dev/null 2>&1; then
+        pkg_install python3 >/dev/null 2>&1 || true
     fi
-    prompt prompt_download_archive
-    ask _input
-    case "${_input,,}" in
-        y|yes|д|да|是|好)
-            _dest_dir="${USER_HOME:-/home/$NEW_USER_NAME}"
-            _dest_file="$_dest_dir/$(basename "$SECRETS_ARCHIVE")"
-            if [ -d "$_dest_dir" ] && install -m 600 -o "$NEW_USER_NAME" -g "$USER_GROUP" "$SECRETS_ARCHIVE" "$_dest_file" 2>/dev/null; then
-                ok secrets_download_ready "$_dest_file"
-                msg secrets_download_cmd
-                _c_ip=""
-                _c_port=""
-                _s_ip=""
-                _s_port=""
-                if [ -n "${SSH_CONNECTION:-}" ]; then
-                    read -r _c_ip _c_port _s_ip _s_port <<< "$SSH_CONNECTION" || true
-                fi
-                if [ -z "$_s_ip" ]; then
-                    _s_ip="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
-                fi
-                [ -n "$_s_ip" ] || _s_ip="<SERVER_IP>"
-                printf '    scp -P %s %s@%s:%s .\n' "$NEW_SSH_PORT" "$NEW_USER_NAME" "$_s_ip" "$_dest_file"
-                msg secrets_download_delete "$_dest_file"
-            else
-                warn secrets_archive_copy_failed
+    if ! command -v openssl >/dev/null 2>&1; then
+        pkg_install openssl >/dev/null 2>&1 || true
+    fi
+    if ! command -v python3 >/dev/null 2>&1 || ! command -v openssl >/dev/null 2>&1; then
+        warn secrets_link_failed "$SECRETS_ARCHIVE"
+        return 1
+    fi
+    _ttl="${DSS_SECRETS_TTL:-300}"
+    case "$_ttl" in ''|*[!0-9]*) _ttl=300 ;; esac
+    _dir="$( (umask 077; mktemp -d /root/.dss-export.XXXXXX) 2>/dev/null || true )"
+    if [ -z "$_dir" ]; then
+        warn secrets_link_failed "$SECRETS_ARCHIVE"
+        return 1
+    fi
+    chmod 700 "$_dir" 2>/dev/null || true
+    _archive_path="$_dir/$(basename "$SECRETS_ARCHIVE")"
+    if ! mv -f "$SECRETS_ARCHIVE" "$_archive_path" 2>/dev/null; then
+        rm -rf "$_dir"
+        warn secrets_link_failed "$SECRETS_ARCHIVE"
+        return 1
+    fi
+    SECRETS_ARCHIVE="$_archive_path"
+    chmod 600 "$_archive_path" 2>/dev/null || true
+    if ! (umask 077; openssl req -x509 -newkey rsa:2048 -nodes \
+            -keyout "$_dir/server.key" -out "$_dir/server.crt" -days 1 \
+            -subj "/CN=dss-secrets" >/dev/null 2>&1); then
+        warn secrets_link_failed "$_archive_path"
+        return 1
+    fi
+    chmod 600 "$_dir/server.key" "$_dir/server.crt" 2>/dev/null || true
+    _token="$(od -An -tx1 -N16 /dev/urandom 2>/dev/null | tr -d ' \n' || true)"
+    if [ -z "$_token" ]; then
+        _token="$(date +%s 2>/dev/null || true)$RANDOM$RANDOM"
+    fi
+    _port=""
+    _i=0
+    while [ "$_i" -lt 50 ] && [ -z "$_port" ]; do
+        _p=""
+        if command -v shuf >/dev/null 2>&1; then
+            _p="$(shuf -i 30000-60000 -n 1 2>/dev/null || true)"
+        fi
+        if [ -z "$_p" ]; then
+            _p=$((30000 + RANDOM % 30001))
+        fi
+        if [ "$_p" != "$NEW_SSH_PORT" ] && ! port_listening "$_p"; then
+            _port="$_p"
+        fi
+        _i=$((_i + 1))
+    done
+    if [ -z "$_port" ]; then
+        warn secrets_link_failed "$_archive_path"
+        return 1
+    fi
+    cat > "$_dir/server.py" <<'PYEOF'
+#!/usr/bin/env python3
+import http.server
+import os
+import ssl
+import sys
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        token = self.server.token
+        fpath = self.server.fpath
+        name = os.path.basename(fpath)
+        if self.path not in ('/' + token, '/' + token + '/' + name):
+            self.send_error(404)
+            return
+        try:
+            with open(fpath, 'rb') as f:
+                data = f.read()
+        except OSError:
+            self.send_error(404)
+            return
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/gzip')
+        self.send_header('Content-Length', str(len(data)))
+        self.send_header('Content-Disposition', 'attachment; filename="' + name + '"')
+        self.send_header('Cache-Control', 'no-store')
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, fmt, *args):
+        pass
+
+
+def main():
+    port = int(sys.argv[1])
+    token = sys.argv[2]
+    fpath = sys.argv[3]
+    cert = sys.argv[4]
+    key = sys.argv[5]
+    srv = http.server.ThreadingHTTPServer(('0.0.0.0', port), Handler)
+    srv.token = token
+    srv.fpath = fpath
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(certfile=cert, keyfile=key)
+    srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+    srv.serve_forever()
+
+
+if __name__ == '__main__':
+    main()
+PYEOF
+    cat > "$_dir/cleanup.sh" <<'CLEANEOF'
+#!/bin/bash
+_dir="$1"
+_port="$2"
+_token="$3"
+_archive="$4"
+_ttl="$5"
+python3 "$_dir/server.py" "$_port" "$_token" "$_archive" "$_dir/server.crt" "$_dir/server.key" >/dev/null 2>&1 &
+_srv=$!
+printf '%s\n' "$_srv" > "$_dir/server.pid"
+sleep "$_ttl"
+kill "$_srv" 2>/dev/null || true
+rm -rf "$_dir"
+if command -v ufw >/dev/null 2>&1; then
+    ufw --force delete allow "${_port}/tcp" >/dev/null 2>&1 || true
+fi
+if command -v firewall-cmd >/dev/null 2>&1; then
+    firewall-cmd --remove-port="${_port}/tcp" >/dev/null 2>&1 || true
+fi
+CLEANEOF
+    chmod 700 "$_dir/server.py" "$_dir/cleanup.sh" 2>/dev/null || true
+    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
+        ufw allow "$_port/tcp" comment "DSS secrets temp" >/dev/null 2>&1 || true
+    fi
+    if systemctl is-active --quiet firewalld 2>/dev/null; then
+        firewall-cmd --add-port="$_port/tcp" >/dev/null 2>&1 || true
+    fi
+    if command -v setsid >/dev/null 2>&1; then
+        setsid bash "$_dir/cleanup.sh" "$_dir" "$_port" "$_token" "$_archive_path" "$_ttl" </dev/null >/dev/null 2>&1 &
+    else
+        nohup bash "$_dir/cleanup.sh" "$_dir" "$_port" "$_token" "$_archive_path" "$_ttl" </dev/null >/dev/null 2>&1 &
+    fi
+    disown 2>/dev/null || true
+    _ready=0
+    _i=0
+    while [ "$_i" -lt 25 ]; do
+        if [ -s "$_dir/server.pid" ]; then
+            _pid="$(cat "$_dir/server.pid" 2>/dev/null || true)"
+            if [ -n "$_pid" ] && kill -0 "$_pid" 2>/dev/null; then
+                _ready=1
+                break
             fi
-            ;;
-    esac
+        fi
+        sleep 0.2
+        _i=$((_i + 1))
+    done
+    _c_ip=""
+    _c_port=""
+    _s_ip=""
+    _s_port=""
+    if [ -n "${SSH_CONNECTION:-}" ]; then
+        read -r _c_ip _c_port _s_ip _s_port <<< "$SSH_CONNECTION" || true
+    fi
+    if [ -z "$_s_ip" ]; then
+        _s_ip="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
+    fi
+    [ -n "$_s_ip" ] || _s_ip="<SERVER_IP>"
+    _url_host="$_s_ip"
+    case "$_url_host" in *:*) _url_host="[$_url_host]" ;; esac
+    if [ "$_ready" != 1 ]; then
+        warn secrets_link_failed "$_archive_path"
+        return 1
+    fi
+    sleep 0.3
+    ok secrets_archive_created "$_archive_path"
+    msg secrets_link_ready
+    printf '    https://%s:%s/%s/%s\n' "$_url_host" "$_port" "$_token" "$(basename "$_archive_path")"
+    note secrets_link_selfsigned
+    note secrets_link_expires
+    return 0
 }
 
 auto_verify_access() {
@@ -5431,7 +5578,7 @@ fi
 
 echo ""
 if build_secrets_archive; then
-    offer_secrets_download
+    serve_secrets_archive || true
 fi
 echo ""
 printf '%s>>>%s %s\n' "$C_GREEN" "$C_RESET" "$(t final_all_done "$(hostname)")"
