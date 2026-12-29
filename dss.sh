@@ -4,6 +4,10 @@
 # Запуск ТОЛЬКО на целевом Linux-сервере: sudo bash dss.sh
 # Если падает с "command not found" — на сервере выполни: sed -i 's/\r$//' dss.sh
 # Репозиторий: https://github.com/KOSBI-dev/Default-Security-Server
+# v7.2.11:
+#   - шаги 16-18 (Cloudflare/Tailscale/ZeroTier) не выводятся, если отключены
+#   - 2FA: скрыт авто-код google-authenticator, аварийные коды выводятся
+#     только после успешного подтверждения кода пользователем
 # v7.2.10:
 #   - 2FA: WINDOW_SIZE 3 (-w 3 вместо -w 17)
 # v7.2.9:
@@ -230,7 +234,7 @@ set -E
 # =============================================================================
 # Глобальные переменные
 # =============================================================================
-SCRIPT_VERSION="v7.2.10"
+SCRIPT_VERSION="v7.2.11"
 LAST_STEP="Preparation"
 TS="$(date +%Y%m%d%H%M%S)"
 BACKUP_DIR="/root/dss-backup-$TS"
@@ -602,6 +606,7 @@ load_lang() {
         MSG[ga_error]='google-authenticator завершился с ошибкой'
         MSG[ga_file_missing]='Файл %s не создан'
         MSG[otp_ok]='Код подтверждён'
+        MSG[scratch_codes_title]='АВАРИЙНЫЕ КОДЫ (emergency scratch codes) — сохрани их:'
         MSG[tfa_mandatory]='2FA обязательна (nullok убран из %s)'
         MSG[tfa_nullok_remove_failed]='Не удалось убрать nullok — проверь %s вручную'
         MSG[tfa_not_configured_title]='2FA НЕ НАСТРОЕНА — сейчас вход ТОЛЬКО ПО КЛЮЧУ'
@@ -1027,6 +1032,7 @@ load_lang() {
         MSG[ga_error]='google-authenticator exited with an error'
         MSG[ga_file_missing]='File %s was not created'
         MSG[otp_ok]='Code confirmed'
+        MSG[scratch_codes_title]='EMERGENCY SCRATCH CODES — save these:'
         MSG[tfa_mandatory]='2FA is mandatory (nullok removed from %s)'
         MSG[tfa_nullok_remove_failed]='Failed to remove nullok — check %s manually'
         MSG[tfa_not_configured_title]='2FA IS NOT CONFIGURED — login is KEY-ONLY now'
@@ -1452,6 +1458,7 @@ load_lang() {
         MSG[ga_error]='google-authenticator 执行出错'
         MSG[ga_file_missing]='文件 %s 未创建'
         MSG[otp_ok]='验证码已确认'
+        MSG[scratch_codes_title]='紧急备用码（emergency scratch codes）— 请妥善保存：'
         MSG[tfa_mandatory]='2FA 已设为强制（已从 %s 移除 nullok）'
         MSG[tfa_nullok_remove_failed]='未能移除 nullok — 请手动检查 %s'
         MSG[tfa_not_configured_title]='2FA 未配置 — 当前仅允许密钥登录'
@@ -4457,14 +4464,17 @@ if [ "$ENABLE_2FA" = "y" ]; then
         # запроса кода), а сам OTP-код вводится нашим _dss_read_line: так
         # Backspace/DEL/^H работают одинаково во всех запросах скрипта.
         # google-authenticator рисует QR-код только если stdout — TTY, поэтому
-        # через script (PTY) сохраняем QR и одновременно пишем вывод в tee-лог.
+        # через script (PTY) сохраняем вывод, затем показываем QR и секрет,
+        # но скрываем авто-код и scratch-коды до подтверждения кода.
         if command -v script >/dev/null 2>&1; then
             _ga_cmd="sudo -H -u \"$NEW_USER_NAME\" google-authenticator -t -d -f -r 3 -R 30 -w 3 -C -s \"$GA_FILE\""
-            script -q -e -c "$_ga_cmd" /dev/null 2>&1 | tee "$_ga_log"
+            script -q -e -c "$_ga_cmd" /dev/null > "$_ga_log" 2>&1
+            _ga_rc=$?
         else
-            sudo -H -u "$NEW_USER_NAME" google-authenticator -t -d -f -r 3 -R 30 -w 3 -C -s "$GA_FILE" 2>&1 | tee "$_ga_log"
+            # shellcheck disable=SC2024
+            sudo -H -u "$NEW_USER_NAME" google-authenticator -t -d -f -r 3 -R 30 -w 3 -C -s "$GA_FILE" > "$_ga_log" 2>&1
+            _ga_rc=$?
         fi
-        _ga_rc=${PIPESTATUS[0]}
         if [ "$_ga_rc" -ne 0 ]; then
             err ga_error
             rm -f "$_ga_log"
@@ -4475,6 +4485,8 @@ if [ "$ENABLE_2FA" = "y" ]; then
             rm -f "$_ga_log"
             continue
         fi
+        sed -e '/Your verification code for code/d' \
+            -e '/Your emergency scratch codes are:/,$d' "$_ga_log"
         prompt prompt_otp_code
         ask INPUT_OTP
         INPUT_OTP="${INPUT_OTP// /}"
@@ -4505,6 +4517,14 @@ if [ "$ENABLE_2FA" = "y" ]; then
         fi
         ok otp_ok
         TFA_OK=1
+        _ga_scratch="$(grep -E '^[0-9]{8}$' "$GA_FILE" 2>/dev/null || true)"
+        if [ -n "$_ga_scratch" ]; then
+            echo ""
+            msg scratch_codes_title
+            while IFS= read -r _sc; do
+                [ -n "$_sc" ] && printf '    %s\n' "$_sc"
+            done <<< "$_ga_scratch"
+        fi
         rm -f "$_ga_log"
         break
     done
@@ -4734,10 +4754,8 @@ fi
 # =============================================================================
 # Шаг 16: Cloudflare Tunnel (опционально)
 # =============================================================================
-step 16 step16
-if [ "$ENABLE_CLOUDFLARE" != "y" ]; then
-    info cf_disabled
-else
+if [ "$ENABLE_CLOUDFLARE" = "y" ]; then
+    step 16 step16
     if ! command -v cloudflared >/dev/null 2>&1; then
         info cf_downloading
         _cf_tmp="$(mktemp)"
@@ -4867,10 +4885,8 @@ fi
 # =============================================================================
 # Шаг 17: Tailscale / Headscale (опционально)
 # =============================================================================
-step 17 step17
-if [ "$ENABLE_TAILSCALE" != "y" ]; then
-    info ts_disabled
-else
+if [ "$ENABLE_TAILSCALE" = "y" ]; then
+    step 17 step17
     if ! command -v tailscale >/dev/null 2>&1; then
         TAILSCALE_NEW=1
         info ts_preparing_repo
@@ -4998,10 +5014,8 @@ fi
 # =============================================================================
 # Шаг 18: ZeroTier (опционально)
 # =============================================================================
-step 18 step18
-if [ "$ENABLE_ZEROTIER" != "y" ]; then
-    info zt_disabled
-else
+if [ "$ENABLE_ZEROTIER" = "y" ]; then
+    step 18 step18
     if ! command -v zerotier-cli >/dev/null 2>&1 && ! command -v zerotier-one >/dev/null 2>&1; then
         ZEROTIER_NEW=1
         info zt_preparing_repo
