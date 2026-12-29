@@ -4,6 +4,9 @@
 # Запуск ТОЛЬКО на целевом Linux-сервере: sudo bash dss.sh
 # Если падает с "command not found" — на сервере выполни: sed -i 's/\r$//' dss.sh
 # Репозиторий: https://github.com/KOSBI-dev/Default-Security-Server
+# v7.2.12:
+#   - архив секретов /root/dss-secrets-<ts>.tar.gz (пароли, 2FA, VPN-токены,
+#     отчёт/лог), в конце скрипт предлагает скачать его на ПК
 # v7.2.11:
 #   - шаги 16-18 (Cloudflare/Tailscale/ZeroTier) не выводятся, если отключены
 #   - 2FA: скрыт авто-код google-authenticator, аварийные коды выводятся
@@ -234,13 +237,17 @@ set -E
 # =============================================================================
 # Глобальные переменные
 # =============================================================================
-SCRIPT_VERSION="v7.2.11"
+SCRIPT_VERSION="v7.2.12"
 LAST_STEP="Preparation"
 TS="$(date +%Y%m%d%H%M%S)"
 BACKUP_DIR="/root/dss-backup-$TS"
 LOG_FILE="/root/dss-$TS.log"
 CREDS_FILE="/root/dss-credentials-$TS.txt"
 REPORT_FILE="/root/dss-report-$TS.json"
+SECRETS_ARCHIVE="/root/dss-secrets-$TS.tar.gz"
+SECRETS_ARCHIVE_READY=0
+SECRETS_STAGE=""
+SECRETS_TAR_TMP=""
 STATE_FILE="/etc/dss.conf"
 SSHD_CONFIG="/etc/ssh/sshd_config"
 SSHD_CONFIG_D="/etc/ssh/sshd_config.d"
@@ -665,6 +672,13 @@ load_lang() {
         MSG[final_can_reboot]='Теперь можно перезагрузить сервер: sudo reboot'
         MSG[final_all_done]='Всё готово. Хост: %s.'
         MSG[final_script_done]='Скрипт %s завершён.'
+        MSG[secrets_archive_created]='Архив с секретами создан: %s (chmod 600)'
+        MSG[secrets_archive_failed]='Не удалось создать архив с секретами'
+        MSG[prompt_download_archive]='Скачать архив с секретами на ПК? (y/n) [n]: '
+        MSG[secrets_download_ready]='Архив для скачивания: %s'
+        MSG[secrets_download_cmd]='Выполни на ПК:'
+        MSG[secrets_download_delete]='После скачивания удали архив на сервере: rm %s'
+        MSG[secrets_archive_copy_failed]='Не удалось скопировать архив в домашнюю папку пользователя'
         MSG[script_removed]='Локальная копия скрипта удалена.'
         MSG[help_text]='DSS — скрипт начальной настройки безопасности Linux-сервера\n\nИспользование: sudo bash dss.sh [опции]\n\nОпции:\n  -h, --help                 показать эту справку\n  --lang ru|en|zh            язык интерфейса\n  --user NAME                имя нового пользователя (по умолчанию userssh)\n  --port N                   порт SSH (1024-65535)\n  --key-file PATH            файл с публичным SSH-ключом (можно несколько раз)\n  --no-2fa                   не включать 2FA\n  --netbird                  установить NetBird\n  --netbird-key KEY          setup key NetBird\n  --netbird-key-file PATH    файл с setup key NetBird\n  --cloudflare-tunnel        установить Cloudflare Tunnel (cloudflared)\n  --cloudflare-tunnel-token-file PATH  файл с токеном Cloudflare Tunnel\n  --tailscale                установить Tailscale (или подключить к Headscale)\n  --tailscale-auth-key-file PATH  файл с auth key Tailscale\n  --tailscale-login-server URL    URL control-сервера Headscale\n  --zerotier                 установить ZeroTier\n  --zerotier-network ID      ID сети ZeroTier (16 hex-символов)\n  --zerotier-network-file PATH    файл с ID сети ZeroTier\n  --skip-upgrade             пропустить обновление системы\n  --auto-updates             включить автообновления безопасности\n  --sysctl-hardening         включить sysctl-харденинг\n  --dry-run, --check         проверить окружение и показать план без изменений\n  --save-creds               сохранить пароли в /root/dss-credentials-<ts>.txt\n  --keep-port                использовать сохранённый порт из /etc/dss.conf\n  --keep-passwords           не менять существующие пароли пользователя и root\n  --keep-script              не удалять локальную копию скрипта\n  --allow-unsynced-ntp       разрешить 2FA без синхронизации NTP\n  --force-container          разрешить запуск в контейнере\n  --rollback                 откатить изменения из последнего бэкапа\n  --yes                      не задавать подтверждающих вопросов\n  --quiet                    меньше информационного вывода\n\nПеременные окружения: DSS_LANG, NEW_SSH_PORT, PUBKEY, SKIP_UPGRADE, NETBIRD_OPEN_WEB, DSS_KEEP_SCRIPT, DEBUG, NO_COLOR'
         MSG[cli_unknown]='Неизвестная опция: %s (см. --help)'
@@ -1091,6 +1105,13 @@ load_lang() {
         MSG[final_can_reboot]='You can now reboot the server: sudo reboot'
         MSG[final_all_done]='All done. Host: %s.'
         MSG[final_script_done]='Script %s finished.'
+        MSG[secrets_archive_created]='Secrets archive created: %s (chmod 600)'
+        MSG[secrets_archive_failed]='Failed to create secrets archive'
+        MSG[prompt_download_archive]='Download secrets archive to PC? (y/n) [n]: '
+        MSG[secrets_download_ready]='Archive ready for download: %s'
+        MSG[secrets_download_cmd]='Run on your PC:'
+        MSG[secrets_download_delete]='After downloading, delete the archive on the server: rm %s'
+        MSG[secrets_archive_copy_failed]='Failed to copy archive to the user home directory'
         MSG[script_removed]='Local copy of the script removed.'
         MSG[help_text]='DSS — Linux server initial security hardening script\n\nUsage: sudo bash dss.sh [options]\n\nOptions:\n  -h, --help                 show this help\n  --lang ru|en|zh            interface language\n  --user NAME                new user name (default userssh)\n  --port N                   SSH port (1024-65535)\n  --key-file PATH            public SSH key file (can be repeated)\n  --no-2fa                   do not enable 2FA\n  --netbird                  install NetBird\n  --netbird-key KEY          NetBird setup key\n  --netbird-key-file PATH    file with NetBird setup key\n  --cloudflare-tunnel        install Cloudflare Tunnel (cloudflared)\n  --cloudflare-tunnel-token-file PATH  file with Cloudflare Tunnel token\n  --tailscale                install Tailscale (or connect to Headscale)\n  --tailscale-auth-key-file PATH  file with Tailscale auth key\n  --tailscale-login-server URL    Headscale/control server URL\n  --zerotier                 install ZeroTier\n  --zerotier-network ID      ZeroTier network ID (16 hex chars)\n  --zerotier-network-file PATH    file with ZeroTier network ID\n  --skip-upgrade             skip system update\n  --auto-updates             enable automatic security updates\n  --sysctl-hardening         enable sysctl hardening\n  --dry-run, --check         check environment and show plan without changes\n  --save-creds               save passwords to /root/dss-credentials-<ts>.txt\n  --keep-port                use saved SSH port from /etc/dss.conf\n  --keep-passwords           do not change existing user and root passwords\n  --keep-script              do not delete local copy of the script\n  --allow-unsynced-ntp       allow 2FA without NTP synchronization\n  --force-container          allow running inside a container\n  --rollback                 roll back changes from the latest backup\n  --yes                      do not ask confirmation questions\n  --quiet                    less informational output\n\nEnvironment variables: DSS_LANG, NEW_SSH_PORT, PUBKEY, SKIP_UPGRADE, NETBIRD_OPEN_WEB, DSS_KEEP_SCRIPT, DEBUG, NO_COLOR'
         MSG[cli_unknown]='Unknown option: %s (see --help)'
@@ -1517,6 +1538,13 @@ load_lang() {
         MSG[final_can_reboot]='现在可以重启服务器：sudo reboot'
         MSG[final_all_done]='全部完成。主机：%s。'
         MSG[final_script_done]='脚本 %s 已完成。'
+        MSG[secrets_archive_created]='已创建密钥归档：%s（chmod 600）'
+        MSG[secrets_archive_failed]='创建密钥归档失败'
+        MSG[prompt_download_archive]='是否将密钥归档下载到电脑？(y/n) [n]：'
+        MSG[secrets_download_ready]='可供下载的归档：%s'
+        MSG[secrets_download_cmd]='请在电脑上运行：'
+        MSG[secrets_download_delete]='下载后请在服务器上删除归档：rm %s'
+        MSG[secrets_archive_copy_failed]='无法将归档复制到用户主目录'
         MSG[script_removed]='脚本的本地副本已删除。'
         MSG[help_text]='DSS — Linux 服务器初始安全加固脚本\n\n用法：sudo bash dss.sh [选项]\n\n选项：\n  -h, --help                 显示此帮助\n  --lang ru|en|zh            界面语言\n  --user NAME                新用户名（默认 userssh）\n  --port N                   SSH 端口（1024-65535）\n  --key-file PATH            公钥文件（可重复指定）\n  --no-2fa                   不启用 2FA\n  --netbird                  安装 NetBird\n  --netbird-key KEY          NetBird setup key\n  --netbird-key-file PATH    包含 NetBird setup key 的文件\n  --cloudflare-tunnel        安装 Cloudflare Tunnel（cloudflared）\n  --cloudflare-tunnel-token-file PATH  Cloudflare Tunnel 令牌文件\n  --tailscale                安装 Tailscale（或连接 Headscale）\n  --tailscale-auth-key-file PATH  Tailscale auth key 文件\n  --tailscale-login-server URL    Headscale/控制服务器 URL\n  --zerotier                 安装 ZeroTier\n  --zerotier-network ID      ZeroTier 网络 ID（16 位十六进制）\n  --zerotier-network-file PATH    ZeroTier 网络 ID 文件\n  --skip-upgrade             跳过系统更新\n  --auto-updates             启用自动安全更新\n  --sysctl-hardening         启用 sysctl 加固\n  --dry-run, --check         检查环境并显示计划，不做更改\n  --save-creds               将密码保存到 /root/dss-credentials-<ts>.txt\n  --keep-port                使用 /etc/dss.conf 中保存的 SSH 端口\n  --keep-passwords           不修改现有用户和 root 密码\n  --keep-script              不删除脚本的本地副本\n  --allow-unsynced-ntp       允许在未同步 NTP 时启用 2FA\n  --force-container          允许在容器内运行\n  --rollback                 从最新备份回滚更改\n  --yes                      不询问确认问题\n  --quiet                    减少信息输出\n\n环境变量：DSS_LANG, NEW_SSH_PORT, PUBKEY, SKIP_UPGRADE, NETBIRD_OPEN_WEB, DSS_KEEP_SCRIPT, DEBUG, NO_COLOR'
         MSG[cli_unknown]='未知选项：%s（参见 --help）'
@@ -2249,6 +2277,12 @@ on_exit() {
     cleanup_auto_test
     rm -f "${_ga_log:-}" 2>/dev/null || true
     rm -f "${TS_KEY_TMP:-}" 2>/dev/null || true
+    if [ -n "${SECRETS_STAGE:-}" ]; then
+        rm -rf "$SECRETS_STAGE" 2>/dev/null || true
+    fi
+    if [ -n "${SECRETS_TAR_TMP:-}" ]; then
+        rm -f "$SECRETS_TAR_TMP" 2>/dev/null || true
+    fi
     if [ -n "${INTERRUPTED:-}" ]; then
         warn signal_interrupted "$INTERRUPTED"
     fi
@@ -2999,6 +3033,131 @@ EOF
     else
         rm -f "$_tmp"
     fi
+}
+
+# Архив со всеми секретами (пароли, 2FA, VPN-токены) + отчёт/лог/состояние.
+build_secrets_archive() {
+    local _stage _tar_tmp _vpn_file
+    SECRETS_ARCHIVE_READY=0
+    _stage="$( (umask 077; mktemp -d /root/.dss-secrets.XXXXXX) 2>/dev/null || true )"
+    if [ -z "$_stage" ]; then
+        warn secrets_archive_failed
+        return 1
+    fi
+    SECRETS_STAGE="$_stage"
+    chmod 700 "$_stage" 2>/dev/null || true
+    if ! {
+        printf 'host=%s\n' "$(hostname)"
+        printf 'ssh_port=%s\n' "$NEW_SSH_PORT"
+        printf 'user=%s\n' "$NEW_USER_NAME"
+        printf 'user_password=%s\n' "${USER_PASSWORD:-}"
+        printf 'root_password=%s\n' "${ROOT_PASSWORD:-}"
+        printf 'backup_dir=%s\n' "$BACKUP_DIR"
+        printf 'two_factor=%s\n' "$([ "$TFA_OK" = 1 ] && echo enabled || echo disabled)"
+        printf 'firewall=%s\n' "${FIREWALL:-none}"
+    } > "$_stage/credentials.txt" 2>/dev/null; then
+        rm -rf "$_stage"
+        SECRETS_STAGE=""
+        warn secrets_archive_failed
+        return 1
+    fi
+    chmod 600 "$_stage/credentials.txt" 2>/dev/null || true
+    if [ "$TFA_OK" = 1 ] && [ -n "${GA_FILE:-}" ] && [ -r "$GA_FILE" ]; then
+        if cp -p "$GA_FILE" "$_stage/.google_authenticator" 2>/dev/null; then
+            chmod 600 "$_stage/.google_authenticator" 2>/dev/null || true
+        fi
+    fi
+    if [ -f "$REPORT_FILE" ]; then
+        cp -p "$REPORT_FILE" "$_stage/report.json" 2>/dev/null || true
+    fi
+    if [ -f "$LOG_FILE" ]; then
+        cp -p "$LOG_FILE" "$_stage/dss.log" 2>/dev/null || true
+    fi
+    if [ -f "$STATE_FILE" ]; then
+        cp -p "$STATE_FILE" "$_stage/dss.conf" 2>/dev/null || true
+    fi
+    _vpn_file="$_stage/vpn_secrets.txt"
+    : > "$_vpn_file" 2>/dev/null || true
+    chmod 600 "$_vpn_file" 2>/dev/null || true
+    if [ -n "${NETBIRD_SETUP_KEY:-}" ]; then
+        printf 'netbird_setup_key=%s\n' "$NETBIRD_SETUP_KEY" >> "$_vpn_file" 2>/dev/null || true
+    fi
+    if [ -n "${CLOUDFLARE_TUNNEL_TOKEN:-}" ]; then
+        printf 'cloudflared_tunnel_token=%s\n' "$CLOUDFLARE_TUNNEL_TOKEN" >> "$_vpn_file" 2>/dev/null || true
+    fi
+    if [ -n "${TAILSCALE_AUTH_KEY:-}" ]; then
+        printf 'tailscale_auth_key=%s\n' "$TAILSCALE_AUTH_KEY" >> "$_vpn_file" 2>/dev/null || true
+    fi
+    if [ -r /etc/cloudflared/token ]; then
+        if cp -p /etc/cloudflared/token "$_stage/cloudflared_token" 2>/dev/null; then
+            chmod 600 "$_stage/cloudflared_token" 2>/dev/null || true
+            printf 'cloudflared_token=/etc/cloudflared/token\n' >> "$_vpn_file" 2>/dev/null || true
+        fi
+    fi
+    if [ ! -s "$_vpn_file" ]; then
+        rm -f "$_vpn_file" 2>/dev/null || true
+    fi
+    _tar_tmp="$( (umask 077; mktemp /root/.dss-secrets.XXXXXX.tar.gz) 2>/dev/null || true )"
+    if [ -z "$_tar_tmp" ]; then
+        rm -rf "$_stage"
+        SECRETS_STAGE=""
+        warn secrets_archive_failed
+        return 1
+    fi
+    SECRETS_TAR_TMP="$_tar_tmp"
+    if tar -czf "$_tar_tmp" -C "$_stage" . 2>/dev/null; then
+        chmod 600 "$_tar_tmp" 2>/dev/null || true
+        if mv -f "$_tar_tmp" "$SECRETS_ARCHIVE" 2>/dev/null; then
+            chmod 600 "$SECRETS_ARCHIVE" 2>/dev/null || true
+            chown root:root "$SECRETS_ARCHIVE" 2>/dev/null || true
+            SECRETS_ARCHIVE_READY=1
+        fi
+    fi
+    rm -f "$_tar_tmp" 2>/dev/null || true
+    SECRETS_TAR_TMP=""
+    rm -rf "$_stage" 2>/dev/null || true
+    SECRETS_STAGE=""
+    if [ "$SECRETS_ARCHIVE_READY" = 1 ]; then
+        ok secrets_archive_created "$SECRETS_ARCHIVE"
+        return 0
+    fi
+    warn secrets_archive_failed
+    return 1
+}
+
+offer_secrets_download() {
+    local _input _dest_dir _dest_file _c_ip _c_port _s_ip _s_port
+    [ "$SECRETS_ARCHIVE_READY" = 1 ] || return 0
+    if [ "$ASSUME_YES" = 1 ]; then
+        return 0
+    fi
+    prompt prompt_download_archive
+    ask _input
+    case "${_input,,}" in
+        y|yes|д|да|是|好)
+            _dest_dir="${USER_HOME:-/home/$NEW_USER_NAME}"
+            _dest_file="$_dest_dir/$(basename "$SECRETS_ARCHIVE")"
+            if [ -d "$_dest_dir" ] && install -m 600 -o "$NEW_USER_NAME" -g "$USER_GROUP" "$SECRETS_ARCHIVE" "$_dest_file" 2>/dev/null; then
+                ok secrets_download_ready "$_dest_file"
+                msg secrets_download_cmd
+                _c_ip=""
+                _c_port=""
+                _s_ip=""
+                _s_port=""
+                if [ -n "${SSH_CONNECTION:-}" ]; then
+                    read -r _c_ip _c_port _s_ip _s_port <<< "$SSH_CONNECTION" || true
+                fi
+                if [ -z "$_s_ip" ]; then
+                    _s_ip="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
+                fi
+                [ -n "$_s_ip" ] || _s_ip="<SERVER_IP>"
+                printf '    scp -P %s %s@%s:%s .\n' "$NEW_SSH_PORT" "$NEW_USER_NAME" "$_s_ip" "$_dest_file"
+                msg secrets_download_delete "$_dest_file"
+            else
+                warn secrets_archive_copy_failed
+            fi
+            ;;
+    esac
 }
 
 auto_verify_access() {
@@ -5270,6 +5429,10 @@ else
     esac
 fi
 
+echo ""
+if build_secrets_archive; then
+    offer_secrets_download
+fi
 echo ""
 printf '%s>>>%s %s\n' "$C_GREEN" "$C_RESET" "$(t final_all_done "$(hostname)")"
 printf '%s>>>%s %s\n' "$C_GREEN" "$C_RESET" "$(t final_script_done "$SCRIPT_VERSION")"
